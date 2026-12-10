@@ -84,6 +84,8 @@ class Config:
     camera_pin_change: bool = _opt("bool", False)  # PLAN3 §2: the ingress PIN change route (slice D); off until T5
     camera_pin_remove: bool = _opt("bool", False)  # ingress PIN removal and first set; never run on a robot yet
     rt_url: str = _opt("str?", "")
+    # EXPERIMENTAL: LinkVisual monitor routes for an outside client (camera.LinkVisual); off by default
+    camera_linkvisual: bool = _opt("bool", False)
     ledger_import_file: str = _opt("str?", "")
     # built-in Tencent hub
     tx_product_key: str = _opt("str?", "")
@@ -192,7 +194,7 @@ def robot_configs(cfg):
             device_uid=item.get("device_uid", ""), mac=item.get("mac", ""),
             photo_export_dir=f"{cfg.photo_export_dir.rstrip('/')}/{_slug(item['device_name'])}",
             robot_firmware="", album_export=False, album_iv="", camera_pin="", camera_pin_change=False,
-            camera_pin_remove=False, rt_url="", hub=False, hub_passthrough="", tx_product_key="", tx_device_name="",
+            camera_pin_remove=False, rt_url="", camera_linkvisual=False, hub=False, hub_passthrough="", tx_product_key="", tx_device_name="",
             tx_device_secret="", ledger_import_file=""))
     return out
 

@@ -193,3 +193,27 @@ Our client, `python -m mova_local.hub.xnet` [observed; runs against the robot si
 Near-live clips need only `ffmpeg`. Real-time video also needs the hub: turn on the `hub` option, or run it alone with `python -m mova_local.hub`. The hub has its own client for the robot's peer-to-peer video (`mova_local/hub/xnet`, no vendor library).
 
 The hub listens on port 8883. If another add-on already uses that port, move it to another host port and set `hub_passthrough` to `host:port`; the hub then forwards that add-on's clients to it.
+
+## 8. LinkVisual monitor for an outside client (experimental, option `camera_linkvisual`) [unverified on Dreame]
+
+Robots on the Alibaba licence (`ali`) can stream real-time video with LinkVisual: the client asks Alibaba for a
+stream (`/vision/customer/stream/query`), exchanges an offer and answer over Alibaba's WSS signaling, and the robot
+then sends encrypted video straight to the client over LAN UDP. If that LAN path fails, the robot falls back to a
+cloud relay on TCP 8000 (observed on `dreame.vacuum.r2338a` with the vendor app, 10-12-2026: relay first; when
+the relay was unreachable, 7.4 MB of video went to the phone over LAN UDP and nothing to the internet).
+
+The add-on's part is only the robot side, which a client would otherwise send through the vendor cloud:
+
+| Route (`ha` peers) | Body | Robot actions |
+| --- | --- | --- |
+| `POST /api/linkvisual/start` | `{"channelId": "<iotId>"}` | 10001/4 piid 1102 PIN verify, then 10001/1 piid 1 `{"operType":"monitor","operation":"start","token":"alify","area":"4","channelId",...,"session"}`; keep-alive 10001/1 piid 6 every 20 s (§5.7) |
+| `POST /api/linkvisual/stop` | `{}` | 10001/1 piid 1 monitor `end` with the same fields |
+| `GET /api/linkvisual/state` | | reads 10001.1 |
+
+The values come from felixsteghofer/dreame-live-camera (MIT, verified on `mova.vacuum.r2475a`), which also sends
+10001/4 piid 1100 `{"open": true}` and 10001/7 piid 11 before the start. The guard still denies both (R17); add
+them only if a robot refuses the start without them. The client keeps all cloud work (the vendor auth code, the
+Alibaba identity, the stream query and the signaling), and the robot must be allowed to reach the Alibaba IoT MQTT
+(`iot-auth-global.aliyuncs.com` and its `*.iot-as-mqtt.<region>.aliyuncs.com` shard, TCP 443). The video stays on
+the LAN as long as the direct path works.
+

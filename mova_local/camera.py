@@ -648,9 +648,11 @@ class Camera:
 
     # real time (VIDEO §5.7)
 
-    async def open_viewer(self, exclusive=False, join=False):
+    async def open_viewer(self, exclusive=False, join=False, start=None):
         """Count one viewer, starting the monitor for the first. Returns the session. exclusive: refuse to share.
-        join: only join the monitor a viewer already holds, never start one (EXTRAS §6.8)."""
+        join: only join the monitor a viewer already holds, never start one (EXTRAS §6.8).
+        start: the monitor start's token fields, for a provider that hands the stream to another client (LinkVisual);
+        None: random values for the built-in real-time path."""
         async with self._rt_lock:
             if self.running:
                 raise Busy("near-live clips are running")
@@ -669,8 +671,9 @@ class Camera:
                 session = new_session()
                 await self.unlock(session)
                 # inferred: random values; locally unused, but the robot needs them non-empty
-                extra = {"token": secrets.token_hex(16), "channelId": secrets.token_hex(8),
-                         "encryptionKey": secrets.token_hex(16)}
+                extra = dict(start) if start is not None else {
+                    "token": secrets.token_hex(16), "channelId": secrets.token_hex(8),
+                    "encryptionKey": secrets.token_hex(16)}
                 self._rt = (session, extra)
                 result = await self._act(1, 1, {"operType": "monitor", "operation": "start", **extra,
                                                 "session": session})
@@ -1045,3 +1048,75 @@ class FillLight:
         if _code(result) != 0:
             log.info("fill light answered code %.16r", _code(result))
         await ctx.call("get_properties", [{"siid": FILL[0], "piid": FILL[1]}])  # an action gets no seam re-read
+
+
+# LinkVisual (Alibaba) monitor for an outside client. EXPERIMENTAL, option camera_linkvisual (default off).
+# Field values from felixsteghofer/dreame-live-camera (aliyun/manager.py, MIT, verified on mova.vacuum.r2475a):
+# monitor start {"token": "alify", "channelId": <the device's Alibaba iotId>, "area": "4"}. The client then does the
+# Alibaba signaling itself (/vision/customer/stream/query, WSS) and receives the video over LAN UDP. The robot
+# must reach the Alibaba IoT MQTT for that signaling; this add-on only starts, keeps alive and ends the monitor.
+CHANNEL_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")  # inferred: iotIds are short ASCII ids
+LINKVISUAL_START = {"token": "alify", "area": "4"}
+
+
+class LinkVisual:
+    name = "linkvisual"
+    poll = ()
+    commands = {}
+    send_commands = {}
+
+    def __init__(self, cam, enabled=False):
+        self.camera, self.enabled = cam, enabled
+        self.session = None  # the session of the monitor this provider opened, while it is open
+        self.routes = {("POST", "/api/linkvisual/start"): (self._on_start, "ha"),
+                       ("POST", "/api/linkvisual/stop"): (self._on_stop, "ha"),
+                       ("GET", "/api/linkvisual/state"): (self._on_state, "ha")}
+
+    def configs(self, ctx):
+        return ()
+
+    def states(self, ctx):
+        return {}
+
+    def _off(self):
+        return None if self.enabled else (404, {"ok": False, "error": "camera_linkvisual is off"}, {})
+
+    async def _on_start(self, ctx, req, body):
+        if (off := self._off()) is not None:
+            return off
+        channel = body.get("channelId")
+        if set(body) != {"channelId"} or not (isinstance(channel, str) and CHANNEL_ID.fullmatch(channel)):
+            return 400, {"ok": False, "error": 'body must be exactly {"channelId": "<iotId>"}'}, {}
+        if self.session is not None:
+            return 409, {"ok": False, "error": "a LinkVisual monitor is already open"}, {}
+        try:
+            session = await self.camera.open_viewer(exclusive=True,
+                                                    start={**LINKVISUAL_START, "channelId": channel})
+        except Busy as e:
+            return 409, {"ok": False, "error": str(e)}, {}
+        except (ClipFailed, *CALL_ERRORS) as e:
+            log.warning("LinkVisual monitor start failed: %s", type(e).__name__)
+            return 502, {"ok": False, "error": "camera start failed"}, {}
+        self.session = session
+        log.info("LinkVisual monitor started")
+        return 200, {"ok": True, "session": session}, {}
+
+    async def _on_stop(self, ctx, req, body):
+        if (off := self._off()) is not None:
+            return off
+        if body:
+            return 400, {"ok": False, "error": "body must be {}"}, {}
+        if self.session is None:
+            return 200, {"ok": True, "open": False}, {}
+        self.session = None
+        await self.camera.close_viewer()
+        log.info("LinkVisual monitor ended")
+        return 200, {"ok": True, "open": False}, {}
+
+    async def _on_state(self, ctx, req, body):
+        if (off := self._off()) is not None:
+            return off
+        items = await ctx.call("get_properties", [{"siid": SIID, "piid": 1}])
+        item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+        return 200, {"ok": True, "open": self.session is not None, "code": item.get("code"),
+                     "value": item.get("value")}, {}

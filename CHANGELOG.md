@@ -2,6 +2,10 @@
 
 Earlier versions, from 0.1.6 (public on 5 December 2026), are in the git history.
 
+## 0.3.13+lv.1 (experimental fork, not released upstream)
+
+New option `camera_linkvisual` (default off): three `ha`-class routes that start, end and read a LinkVisual (Alibaba) monitor for an outside client such as a fork of [dreame-live-camera](https://github.com/felixsteghofer/dreame-live-camera). `POST /api/linkvisual/start` with `{"channelId": "<iotId>"}` verifies the PIN, starts the monitor with `token "alify"`, `area "4"` and that channelId, and keeps it alive; `POST /api/linkvisual/stop` ends it; `GET /api/linkvisual/state` reads 10001.1. The add-on itself sends nothing to any cloud; the client does the Alibaba signaling and receives the video over LAN UDP, and the robot must reach the Alibaba IoT MQTT for it. The guard is unchanged (no 10001/7, no 4/1100). See docs/VIDEO.md §8.
+
 ## 0.3.13
 
 Plain Docker without the Supervisor ([docs/DOCKER.md](docs/DOCKER.md)): a `Dockerfile` at the repository root, `docker/compose.yaml` and example options for MOVA and Dreame. Without the Supervisor's token, the page no longer trusts `172.30.32.x`: on a plain Docker host those addresses can belong to any container. The Docker image sets `MOVA_LOCAL_STANDALONE=1`, which opens the setup page to loopback, and then only for requests that name a loopback host and come from the page itself (no DNS rebinding, no cross-site requests). A missing token alone never opens it. New option `entity_id_check` (default on) to publish entities where Home Assistant can't be asked first. When a Dreame robot does not connect, the robot check now names port 19973 if `broker_port` is set to something else. Thanks to the users who ran Dreame robots on mova-local and wrote down what they needed.

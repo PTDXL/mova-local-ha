@@ -41,7 +41,7 @@ from . import takephoto, uploads, voices, web
 from .ui import map as map_page
 from .ui import setup as setup_page
 from .broker import Broker, tls_context
-from .camera import Camera, FillLight
+from .camera import Camera, FillLight, LinkVisual
 from .commands import MAP_EDIT, MAP_PERIOD, MAP_REQUEST, REQUEST_MAP, RateLimited
 from .discovery import BASE, Discovery, slug
 from .forward import Forward
@@ -617,6 +617,7 @@ async def start(cfg, root, host=None):
         cruise.Cruise(sel),
         FillLight(camera),  # PLAN3: fill light (10001/3), tease-pet sounds (7/2)
         teasepet.TeasePet(),
+        LinkVisual(camera, cfg.camera_linkvisual),  # EXPERIMENTAL, off by default
     ]
     if cfg.album_export:  # a provider for its debug route; its loop starts below, with photo_export (R22)
         app.album = album.AlbumExport(robot, guard, store, cfg.photo_export_dir, cfg.album_iv,
