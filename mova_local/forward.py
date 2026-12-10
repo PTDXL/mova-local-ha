@@ -91,7 +91,11 @@ class Forward:
             return None
 
     def saved_map(self):
-        """The first decodable mapstr[].map of upload /9 as a Frame, or None (PROTOCOL §4.5 step 3)."""
+        """The current map's mapstr[].map of upload /9 as a Frame, or None (PROTOCOL §4.5 step 3).
+
+        The current map is the entry whose frame carries the map id `curr_id`; without a match
+        (no `curr_id`, or its map does not decode) it is the first decodable entry.
+        """
         file = self.saved_map_file()
         try:
             st = file.stat() if file else None
@@ -109,13 +113,19 @@ class Forward:
         except (OSError, ValueError):
             doc = None
         maps = doc.get("mapstr") if isinstance(doc, dict) else None
+        current = doc.get("curr_id") if isinstance(doc, dict) else None
         for entry in maps if isinstance(maps, list) else []:
             blob = entry.get("map") if isinstance(entry, dict) else None
             try:
-                found = frames.decode(blob) if isinstance(blob, str) else None
+                frame = frames.decode(blob) if isinstance(blob, str) else None
             except ValueError:
                 continue  # inferred: "decodable" = a full frame (header and pixels), as the synthetic frame needs
-            if found is not None:
+            if frame is None:
+                continue
+            if found is None:
+                found = frame  # fallback: the first decodable entry
+            if current is not None and str(frame.map_id) == str(current):
+                found = frame  # inferred: the entry of the current map, as mapdata.saved_maps() selects it
                 break
         self._saved = (key, found)
         log.info("saved map %s", "found" if found else "not found in upload /9")

@@ -97,6 +97,32 @@ def test_saved_map_needs_a_full_frame(tls_files, tmp_path):
     run(go())
 
 
+def test_saved_map_is_the_current_map(tls_files, tmp_path):
+    def listing(curr, *ids):
+        return json.dumps({"curr_id": curr, "mapstr": [{"map": to_text(raw_frame(map_id=i)), "name": "m", "angle": 0}
+                                                         for i in ids]}).encode()
+
+    async def go():
+        async with app_ctx(tls_files, tmp_path, robot=False) as (app, c, aport, bport):
+            f = write_saved(tmp_path, listing(3, 61, 25, 3))
+            assert app.forward.saved_map().map_id == 3  # not the first entry
+            os.utime(f, ns=(1, 1))
+            f.write_bytes(listing("25", 61, 25, 3))
+            os.utime(f, ns=(2, 2))
+            assert app.forward.saved_map().map_id == 25  # curr_id as a string
+            f.write_bytes(listing(7, 61, 25, 3))
+            os.utime(f, ns=(3, 3))
+            assert app.forward.saved_map().map_id == 61  # no entry for curr_id: the first decodable one
+            f.write_bytes(json.dumps({"mapstr": [{"map": "!!"}, {"map": to_text(raw_frame(map_id=25))},
+                                                  {"map": to_text(raw_frame(map_id=3))}]}).encode())
+            os.utime(f, ns=(4, 4))
+            assert app.forward.saved_map().map_id == 25  # no curr_id: the first decodable one
+            f.write_bytes(listing(3, 61, 25))
+            os.utime(f, ns=(5, 5))
+            assert app.forward.saved_map().map_id == 61
+    run(go())
+
+
 def test_path_collected_deduplicated_capped_and_cleared(tls_files, tmp_path):
     async def go():
         async with app_ctx(tls_files, tmp_path) as (app, c, aport, bport):
