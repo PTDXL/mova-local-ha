@@ -889,8 +889,26 @@ class MapEdit:
               "no saved map with this id", 404)
         _need(not entities.task_open(ctx.cache), "not while a task is open", 409)
         reply = await ctx.call("action", edit_params({"sm": {}, "mapid": body["map_id"]}))
+        result = _check(reply)
+        self._remember_selection(body["map_id"])
         log.info("saved map %d selected", body["map_id"])
-        return {"result": _check(reply)}
+        return {"result": result}
+
+    def _remember_selection(self, map_id):
+        """After a switch the robot answers code 0 but a Dreame r2338a (fw 4.3.9) does not upload /9 again, so the
+        stored list keeps the old curr_id: the page showed the old map selected and the camera, the current room and
+        the room settings followed it. Put the choice into the stored copy; the next upload from the robot replaces
+        the file. Never fails the switch."""
+        try:
+            path = self._saved_file()
+            doc = json.loads(path.read_bytes())
+            if not isinstance(doc, dict) or doc.get("curr_id") is None:
+                return
+            doc["curr_id"] = str(map_id) if isinstance(doc["curr_id"], str) else map_id
+            self.store.write_atomic(str(path.relative_to(self.store.root.resolve())),
+                                    json.dumps(doc, separators=(",", ":")).encode())
+        except (AttributeError, OSError, ValueError) as e:
+            log.warning("saved map list not updated after the switch: %s", type(e).__name__)
 
     async def _reset_walls(self, ctx, body):
         _keys(body, ("map_id",))

@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from mova_local import frames, mapedit
+from mova_local import frames, mapdata, mapedit
 from test_mapedit import TAIL, Env, b64, edit_value, frame
 
 P3 = {**TAIL,
@@ -247,6 +247,37 @@ def test_select_sends_sm_for_a_saved_map_only(tmp_path):
     assert e.post("/api/mapedit/select", {"map_id": "7"})[0] == 404
     assert e.post("/api/mapedit/select", {"map_id": saved[0], "x": 1})[0] == 400
     assert len(e.ctx.robot_calls()) == 1
+
+
+def test_select_is_remembered_in_the_stored_list(tmp_path):
+    """A Dreame robot answers code 0 but does not upload /9 again: the stored list must follow the choice."""
+    e = env(tmp_path)
+
+    def selected():
+        return [m["map_id"] for m in mapdata.saved_maps(e.file.read_bytes())["maps"] if m["selected"]]
+
+    assert selected() == [7]
+    e.ctx.code = -3  # a refused switch changes nothing
+    assert e.post("/api/mapedit/select", {"map_id": 8})[0] == 502
+    assert selected() == [7]
+    e.ctx.code = 0
+    assert e.post("/api/mapedit/select", {"map_id": 8})[0] == 200
+    assert selected() == [8]
+    assert e.post("/api/mapedit/select", {"map_id": 7})[0] == 200
+    assert selected() == [7]
+    assert not list(e.file.parent.glob(".nine.*"))  # no temporary file is left behind
+
+
+def test_select_keeps_the_type_of_curr_id_and_ignores_a_list_without_one(tmp_path):
+    e = env(tmp_path)
+    e.file.write_text(json.dumps({**json.loads(e.file.read_text()), "curr_id": "7"}))
+    assert e.post("/api/mapedit/select", {"map_id": 8})[0] == 200
+    assert json.loads(e.file.read_text())["curr_id"] == "8"
+    bare = json.loads(e.file.read_text())
+    del bare["curr_id"]
+    e.file.write_text(json.dumps(bare))
+    assert e.post("/api/mapedit/select", {"map_id": 7})[0] == 200
+    assert "curr_id" not in json.loads(e.file.read_text())
 
 
 def test_multi_floor_on_is_a_ticketed_write(tmp_path):

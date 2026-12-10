@@ -392,3 +392,15 @@ def test_each_new_robot_message_type_is_logged_once(caplog):
             r._on_publish("/status/1000000001/x/m/eu/", b'{"id":1,"data":{"method":"event_occured","params":{}}}')
     lines = [m for m in caplog.messages if "first robot publish" in m]
     assert len(lines) == 2 and "event_occured" in lines[1] and "data keys ['method', 'params']" in lines[1]
+
+
+def test_outline_of_the_mapinfo_push_keeps_keys_and_short_values_only():
+    from mova_local.robot import _outline
+    long = "x" * 40
+    out = _outline({"map_info": {"curr_id": 3, "maps": [{"id": i, "name": "Begane", "map": long} for i in range(6)],
+                                 "deep": {"a": {"b": {"c": {"d": 1}}}}}})
+    info = out["map_info"]
+    assert info["curr_id"] == 3 and info["maps"][0] == {"id": 0, "name": "Begane", "map": "str(40)"}
+    assert len(info["maps"]) == 5 and info["maps"][-1] == "... 6 items"
+    assert info["deep"]["a"]["b"] == "dict"
+    assert _outline(None) is None and _outline(object()) == "object"

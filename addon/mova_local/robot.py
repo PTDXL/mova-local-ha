@@ -59,6 +59,22 @@ def _shape(params):
     return {str(k)[:32]: v if isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 24)
             else type(v).__name__ for k, v in list(params.items())[:12]}
 
+def _outline(x, depth=0):
+    """_shape for nested data (the mapinfo push): keys, numbers and short strings; long strings and deep or long
+    parts as a type and size. Robot data stays data (R5)."""
+    if isinstance(x, (bool, int, float)) or x is None:
+        return x
+    if isinstance(x, str):
+        return x if len(x) <= 24 else f"str({len(x)})"
+    if depth >= 4:
+        return type(x).__name__
+    if isinstance(x, dict):
+        return {str(k)[:32]: _outline(v, depth + 1) for k, v in list(x.items())[:16]}
+    if isinstance(x, list):
+        return [_outline(v, depth + 1) for v in x[:4]] + ([f"... {len(x)} items"] if len(x) > 4 else [])
+    return type(x).__name__
+
+
 class RobotError(Exception):
     """The robot answered a call with an error instead of a result."""
 
@@ -311,6 +327,10 @@ class Robot:
             rid = _msg_id(msg, data)
             if rid is not None:  # observed fw 4.3.9: without an ack the robot resends every event every 30 s
                 self._reply(rid, {"result": "ok"})
+        elif kind == "status" and method == "_sync.update_vacuum_mapinfo":
+            # PROTOCOL §4.3: no reply. A Dreame robot sends this after a map switch and does not upload /9 again, so
+            # the shape is logged to learn what it carries (values: numbers and short strings only).
+            log.info("robot map info: %.600s", _outline(params))
         elif kind == "status" and method == "_otc.info" and isinstance(params, dict):
             # PROTOCOL §4.3 says params.params.fw_ver; live 07/12 that form never set the firmware, so take either
             self.otc = params["params"] if isinstance(params.get("params"), dict) else params
