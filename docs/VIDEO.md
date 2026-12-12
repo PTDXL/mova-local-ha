@@ -249,8 +249,8 @@ the LAN as long as the direct path works.
 This route is not local-only: the signaling needs Alibaba. The options, as far as known:
 
 1. **Answer the robot's Alibaba connection locally** (a local `iot-auth` and IoT MQTT that send the offer). Blocked:
-   the real endpoints chain to the public GlobalSign root, and the r2338a dropped the TLS handshake with any other
-   certificate we offered (tested 10-12-2026, including the Dreame app certificate) [observed]. Needs a certificate
+   the real endpoints chain to the public GlobalSign root, and the r2338a dropped the TLS handshake when offered the
+   Dreame app certificate instead (tested 10-12-2026) [observed]. Needs a certificate
    the robot trusts for those names, which nobody outside the vendor has.
 2. **Catch the relay stream locally** (redirect TCP 8000). The relay is not plain RTMP: ffmpeg fails the handshake
    [observed]. And the session still starts through Alibaba signaling, so this would not remove the cloud anyway.
