@@ -119,6 +119,7 @@ function accessText(d) {
   const settled = d.settled === "removed" ? " The removal took: the stored PIN is gone."
     : d.settled === "not_removed" ? " The removal did not take: the stored PIN stays and PIN checks run again."
     : d.settled === "pin_set" ? " Recorded. If you set this PIN here, save it in step 2 and restart."
+    : d.settled === "no_pin" ? " Recorded: switch the button reset on, do the step at the robot, then set a first PIN."
     : d.value === "no_pin" && !d.no_pin ? " Nothing was removed here, so nothing changed."
     : "";
   return value + settled;
@@ -601,8 +602,8 @@ async function setFirstPin() {
   $("in-first-pin").value = "";
   $("in-first-pin-again").value = "";
   $("in-first-pin-stored").checked = false;
-  say("pin-set-msg", res.status === 200 ? "The robot uses this PIN; it is saved here too. Switch the button reset " +
-    "off if you switched it on." : why(res));
+  say("pin-set-msg", res.status === 200 ? "The robot uses this PIN; it is saved here too." +
+    (res.data.armed ? " The button reset is still on: switch it off." : "") : why(res));
   await loadStatus();
   render();
 }

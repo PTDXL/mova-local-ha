@@ -468,7 +468,10 @@ class Camera:
             "not_removed"  NO_PIN "pending" and a PIN on the robot: NO_PIN dropped, the stored PIN stays
             "pin_set"      NO_PIN "yes" and a PIN on the robot (a first set whose reply was lost, or one set in
                            the vendor app): NO_PIN dropped. No PIN is ever stored from this answer.
-        Without NO_PIN nothing is recorded: an answer of "no PIN" alone never stops working video."""
+            "no_pin"       no NO_PIN, no PIN loaded here (self.pin, from setup.json or the option at start) and no
+                           PIN on the robot: NO_PIN
+                           "yes", so a first PIN can be set.
+        With a PIN stored here, an answer of "no PIN" records nothing: it never stops working video."""
         if self.running or self.viewers or self._changing:
             raise Busy("the camera is in use; close the video first")
         self._changing = True  # no removal or first set may start under an answer that is on its way
@@ -490,6 +493,11 @@ class Camera:
         elif value != 0 and marker is not None:
             self._save_setup(**{NO_PIN: None})
             settled = "not_removed" if marker == "pending" else "pin_set"
+        elif value == 0 and marker is None and not self.pin:
+            # a camera never activated in the vendor app (live 11/12, #2 r9419h and #15 r9540a): with no PIN stored
+            # here no video works yet, so recording it stops nothing and opens the first-PIN page
+            self._save_setup(**{NO_PIN: "yes"})
+            settled = "no_pin"
         log.info("PIN state read: %s, feature %s, settled %s", state, feature, settled)
         return state, feature, settled
 
@@ -538,7 +546,8 @@ class Camera:
 
     async def arm_reset(self, on):
         """Arm (True) or disarm the robot's button reset: 10001/4 piid 1104 {"value": 1|0}, "pin_arm" ticket. The
-        app sends 1 when its forgot-PIN page opens and 0 when it closes; its first-PIN page never arms. Armed only
+        app sends 1 when its forgot-PIN page opens and 0 when it closes; its first-PIN page never arms, yet two robots
+        (live 11/12, #2 r9419h and #15 r9540a) refused a first PIN until armed and Dock was pressed 3 times. Armed only
         while NO_PIN is set (no PIN, or unknown after a removal); disarmed in any state, or a first set would leave
         the robot armed for good. Never while the camera is in use. Nothing here disarms by itself, a restart
         included. Returns True when the robot answered code 0 [inferred: the app ignores this reply]."""
@@ -555,7 +564,8 @@ class Camera:
 
     async def set_first_pin(self, new):
         """A first PIN for a robot without one: 10001/4 piid 1101 {"newcode"} with a "pin_set" ticket, only while
-        NO_PIN is "yes". [unproven] the robot may take it only after its buttons were pressed (the app opens its
+        NO_PIN is "yes". The robot takes it only after its buttons were pressed (reported live 11/12 on r9419h and
+        r9540a: refused until arm_reset(True) and 3 Dock presses) (the app opens its
         "set" button on 10001.1103 == 1 when the 1100 reply has FEATURE); then it answers something else here.
         Returns:
             "set"          out[0].value 1, the PIN stored in setup.json, and the one verify after it answered 2
@@ -632,6 +642,7 @@ class Camera:
         if self._changing:
             raise Busy("a camera PIN change is in progress")
         if not self.running:
+            self._reset()  # segments of an earlier loop are old: the playlist must wait for this loop's first one
             self._task = asyncio.get_running_loop().create_task(self._loop())
 
     async def stop(self):
@@ -820,6 +831,12 @@ class Camera:
                 f.unlink()
         self.segments, self._seq, self._offset, self.error = [], 0, 0.0, None
 
+    def _drop_segments(self):
+        """A failed loop leaves nothing to play: a player must never show an old picture as live (issue #14)."""
+        for seq, _ in self.segments:
+            (self.live / f"s{seq}.ts").unlink(missing_ok=True)
+        self.segments = []
+
     def _name(self):
         ms = max(int(self._wall() * 1000), self._last_name + 1)  # never reuse a name, even within one ms
         self._last_name = ms
@@ -857,6 +874,7 @@ class Camera:
         except (ClipFailed, *CALL_ERRORS) as e:
             self.error = str(e)[:200]
             log.warning("clip loop stopped: %s", self.error)
+            self._drop_segments()
         finally:
             await self._interupt(session)  # never leave the robot recording (§4.1 step 4)
 

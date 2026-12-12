@@ -176,6 +176,19 @@ def test_read_settles_the_recorded_state(tmp_path, marker, robot_pin, settled, a
     assert setup_json(cam.store) == after and cam.pin == pin and bot.piids() == [1100]
 
 
+def test_read_records_no_pin_on_a_never_activated_camera(tmp_path):
+    bot, cam = cam_with(tmp_path, robot_pin=None, pin="", setup={}, feature=1)
+    assert run(cam.read_access()) == ("no_pin", "dock", "no_pin")
+    assert setup_json(cam.store) == {NO_PIN: "yes"} and cam.no_pin == "yes" and bot.piids() == [1100]
+    assert run(cam.read_access())[2] is None  # recorded once
+
+
+def test_read_records_nothing_while_the_option_holds_a_pin(tmp_path):
+    bot, cam = cam_with(tmp_path, robot_pin=None, pin=OLD, setup={})
+    assert run(cam.read_access()) == ("no_pin", None, None)
+    assert setup_json(cam.store) == {} and cam.no_pin is None
+
+
 def test_read_never_stores_a_pin(tmp_path):
     bot, cam = no_pin_cam(tmp_path)
     bot.pin = NEW  # a first set whose reply was lost, or a PIN set in the vendor app
@@ -896,12 +909,39 @@ def test_set_route_stores_the_pin_and_shows_no_secret(tmp_path):
     async def go():
         bot, cam, ob = routes(tmp_path, maker=no_pin_cam)
         status, body, _ = await hit(ob, "POST", SET, dict(SET_BODY))
-        assert status == 200 and body == {"ok": True, "outcome": "set"}
+        assert status == 200 and body == {"ok": True, "outcome": "set", "armed": False}  # armed unknown: disarmed
         full = (await hit(ob, "GET", "/api/setup/status"))[1]
         assert full["camera"]["no_pin"] is None and full["settings"]["camera_pin_set"] is True
         assert all(s not in json.dumps(full) for s in (NEW, h(NEW)))
         assert (await hit(ob, "POST", SET, dict(SET_BODY)))[0] == 409  # the robot has a PIN now
-        assert bot.piids() == [1101, 1102]
+        assert bot.piids() == [1101, 1102, 1104] and bot.armed == 0
+    run(go())
+
+
+def test_first_pin_on_a_never_activated_camera_end_to_end(tmp_path):
+    """#2 (r9419h) and #15 (r9540a), live 11/12: read, refused before the button step, armed, Dock x3, set."""
+    async def go():
+        bot, cam, ob = routes(tmp_path, robot_pin=None, pin="", setup={}, feature=1, press=True)
+        assert (await hit(ob, "POST", SET, dict(SET_BODY)))[0] == 409  # nothing recorded yet
+        status, body, _ = await hit(ob, "POST", STATE, {})
+        assert status == 200 and body["settled"] == "no_pin" and body["no_pin"] == "yes"
+        assert (await hit(ob, "POST", SET, dict(SET_BODY)))[1]["outcome"] == "refused"  # no button step yet
+        assert (await hit(ob, "POST", ARM, {"armed": True}))[0] == 200 and bot.armed == 1
+        bot.pressed = True
+        status, body, _ = await hit(ob, "POST", SET, dict(SET_BODY))
+        assert status == 200 and body == {"ok": True, "outcome": "set", "armed": False} and bot.armed == 0
+        assert setup_json(cam.store) == {"camera_pin": NEW} and bot.pin == NEW
+        assert bot.piids() == [1100, 1101, 1104, 1101, 1102, 1104]
+    run(go())
+
+
+def test_set_route_reports_a_disarm_that_failed(tmp_path):
+    async def go():
+        bot, cam, ob = routes(tmp_path, maker=no_pin_cam)
+        assert (await hit(ob, "POST", ARM, {"armed": True}))[0] == 200
+        bot.lose[1104] = "before"
+        status, body, _ = await hit(ob, "POST", SET, dict(SET_BODY))
+        assert status == 200 and body == {"ok": True, "outcome": "set", "armed": True}  # the page says: switch it off
     run(go())
 
 

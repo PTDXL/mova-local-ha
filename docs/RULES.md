@@ -197,6 +197,7 @@ Option names are proposals. Defaults are the values that work for this robot.
 | `tx_device_secret` | password? | `""` | `<SECRET>` (base64, 16 bytes or more) |
 | `hub` | bool | `false` | run the built-in hub in this add-on: TLS-PSK broker on 8883, STUN on 20002/udp, hub HTTP on 127.0.0.1:18080 (PHASE2 §C) |
 | `hub_passthrough` | str? | `""` | `host:port` for 8883 peers that are not the robot (another add-on moved off 8883); empty = they are closed |
+| `hub_gateway` | off \| on \| reset | `off` | answer the robot's Tencent gateway calls on port 80 of the hub (VIDEO §5.8); `reset` hands the robot back to the Tencent gateway |
 
 The `tx_*` triple, `advertise_host`, `device_ip`, `camera_pin`, `dns` and the TLS pair may instead come from `/data/setup.json` (the setup page); a non-empty option wins, group by group.
 

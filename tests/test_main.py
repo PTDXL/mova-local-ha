@@ -74,6 +74,7 @@ class FakeHub:
         self.cfg, self.secret, self.log = cfg, secret, log
         self.status = hub.Status("running", True, "real-time video on")
         self.broker = hub.TxBroker(cfg.product_key, cfg.device_name)
+        self.gw = None  # the gateway listener (hub_gateway); none here
 
     async def stop(self):
         self.log.append(("hub stop", self.cfg.device_ip))

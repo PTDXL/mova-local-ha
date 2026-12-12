@@ -296,6 +296,21 @@ def test_backup_refuses_an_unexpected_reply_and_shows_names_only(tmp_path, reply
     run(go())
 
 
+@pytest.mark.parametrize("licence, why", [
+    ({"licence": "no-vendor"}, "vendor is missing or empty"),
+    ({**CURRENT_TX, "deviceName": "dn:placeholder"}, "R4: licence productKey/deviceName malformed"),
+    ({**CURRENT_TX, "deviceSecret": SECRET_TX.rstrip("=")}, "R4: deviceSecret is not strict base64 of at least 16 bytes"),
+    ({**CURRENT_TX, "extra": "1"}, "R4: licence must have exactly the tx fields"),
+])
+def test_backup_refusal_names_the_failed_check_and_no_value(tmp_path, licence, why):
+    async def go():
+        store, ob = setup(tmp_path)
+        status, body, _ = await hit(ob, FakeCtx(store, read=read_reply(licence)), "POST", "/api/setup/licence/backup", {})
+        assert status == 502 and body["reason"] == why and f"({why})" in body["error"]
+        assert "placeholder" not in json.dumps(body) and SECRET_TX.rstrip("=") not in json.dumps(body)
+    run(go())
+
+
 def test_backup_download_once_with_its_token(tmp_path):
     async def go():
         store, ob = setup(tmp_path)

@@ -22,7 +22,8 @@ certificate). No answer carries a secret, a PEM or a licence value.
     POST /api/setup/certificate         {cert_pem, key_pem} (stored under /data/tls) or {cert_path, key_path} (under
                                          /ssl). Checked with preflight.check_certificate; refused unless "ok".
     POST /api/setup/licence/backup      {} reads the licence (action 10001/5, piid 1151) and stores it once. Answers
-                                         its field names, its vendor, and a one-time download_token.
+                                         its field names, its vendor, and a one-time download_token. 502 {reason:
+                                         the check the reply failed, never a value; shape} when it is no licence.
     POST /api/setup/licence/download    {token} the backup file once (attachment), within DOWNLOAD_TTL
     POST /api/setup/licence/generate    {replace?: true} new PK, DN and 16-byte secret into setup.json; answers PK
     POST /api/setup/licence/switch      {confirm: "SWITCH"} pushes the generated licence (backup needed, docked, idle)
@@ -33,21 +34,24 @@ certificate). No answer carries a secret, a PEM or a licence value.
                                          setup.json at restart, so a stale one would burn tries), and only when
                                          setup.json holds the PIN the camera runs with.
     POST /api/setup/camera/pin_latch/clear  {} clears the PIN latch (camera.Camera.reset_pin_latch)
-PIN removal and first set (camera.py; built from the vendor app's code, never run on a robot). All four answer 403
+PIN removal and first set (camera.py; built from the vendor app's code; a first set was reported working on two
+robots, 11/12). All four answer 403
 while the option camera_pin_remove is off:
     POST /api/setup/camera/pin_state    {} asks the robot (camera.Camera.read_access). 200 {value: "no_pin" | "set" |
                                          "remembered" | "locked", feature: "none" | "dock" | "buttons", settled:
-                                         None | "removed" | "not_removed" | "pin_set", no_pin}; 502 when the answer
+                                         None | "removed" | "not_removed" | "pin_set" | "no_pin", no_pin}; 502 when the answer
                                          is not understood (nothing changes then).
     POST /api/setup/camera/pin_remove   {confirm: "REMOVE", video_off_and_pictures_deleted: true} removes the PIN
                                          (camera.Camera.remove_pin). Gated as the PIN change (option camera_pin
                                          empty, setup.json holds the running PIN). 200 {outcome: "removed"}; 502
                                          {outcome: "unknown"}: PIN checks stay stopped until pin_state settles it.
     POST /api/setup/camera/pin_arm      {armed: true | false} arms the robot's button reset (camera.Camera.arm_reset;
-                                         true only while no_pin is set). Nothing disarms it by itself.
+                                         true only while no_pin is set). Only a first PIN the robot took disarms it.
     POST /api/setup/camera/pin_set      {new_pin, new_pin_again: 4 digits, stored_in_password_manager: true} sets a
                                          first PIN (camera.Camera.set_first_pin), only while no_pin is "yes" and the
-                                         option camera_pin is empty. 200 {outcome: "set"}; 502 {outcome:
+                                         option camera_pin is empty. Switches the button reset off after a PIN the
+                                         robot took (also when the add-on does not know it was on). 200 {outcome: "set",
+                                         armed: None | bool}; 502 {outcome:
                                          "unconfirmed" | "refused" | "unknown"}.
 GET /api/setup/status also answers camera: {wired, pin_state: None | {code, fail}, pin_pending, pin_change,
 pin_change_blocked: None | why, pin_remove, pin_remove_blocked: None | why, pin_set_blocked: None | why,
@@ -151,24 +155,27 @@ def apply(cfg, store):
 
 
 def licence_from_reply(result):
-    """The licence object of a 10001/5 reply, or None: one out item piid 1151 whose value is a JSON object (as a
-    string or as an object) with a non-empty string vendor. A tx licence must also pass R4, or a rollback could not
-    push it back [inferred]."""
+    """(licence object, None), or (None, why) where why names the failed check and never a value. The object: one
+    out item piid 1151 whose value is a JSON object (as a string or as an object) with a non-empty string vendor.
+    A tx licence must also pass R4, or a rollback could not push it back [inferred]."""
     out = result.get("out") if isinstance(result, dict) and result.get("code", 0) == 0 else None
     items = [i for i in out if isinstance(i, dict) and i.get("piid") == LICENCE_PIID] if isinstance(out, list) else []
     if len(items) != 1:
-        return None
+        return None, "no single piid 1151 item with code 0"
     value = items[0].get("value")
     obj = guard._object(value) if isinstance(value, str) else value  # no duplicate keys, no NaN
-    if not (isinstance(obj, dict) and isinstance(obj.get("vendor"), str) and obj["vendor"]
-            and guard._strict_utf8(obj)):
-        return None
+    if not isinstance(obj, dict):
+        return None, "the value is not a JSON object"
+    if not (isinstance(obj.get("vendor"), str) and obj["vendor"]):
+        return None, "vendor is missing or empty"
+    if not guard._strict_utf8(obj):
+        return None, "a string is not valid UTF-8"
     if obj["vendor"] == "tx":
         try:
             guard.Guard._tx(obj)
-        except guard.Denied:
-            return None
-    return obj
+        except guard.Denied as e:  # fixed texts, never a value (#15: r5770h)
+            return None, str(e)
+    return obj, None
 
 
 def _shape(result):
@@ -471,14 +478,22 @@ class Onboard:
             return _no(409, str(e))
         except camera.ClipFailed as e:
             return _no(502, str(e))
+        # armed None (a restart, or an arm reply not understood) may still be armed: an armed robot lets anyone at
+        # the dock reset the PIN, and a 0 on an unarmed one is what the app sends when its page closes
+        if outcome in ("set", "unconfirmed") and self.camera.armed is not False:
+            try:
+                await self.camera.arm_reset(False)
+            except (camera.Busy, *camera.CALL_ERRORS) as e:
+                log.warning("button reset not switched off after the first PIN (%s)", type(e).__name__)
         if outcome == "set":
-            return _ok(outcome=outcome)
+            return _ok(outcome=outcome, armed=self.camera.armed)
         return _no(502, {
             "unconfirmed": "the robot took the PIN and it is saved here, but the check after it did not pass: PIN "
                            "checks are stopped until you clear the stop",
-            "refused": "the robot did not take the PIN; nothing is saved. It may need the button step first",
+            "refused": "the robot did not take the PIN; nothing is saved. Switch the button reset on, do the step "
+                       "at the robot, wait for its voice prompt, then set the PIN again",
             "unknown": "no clear answer from the robot; nothing is saved. Read the PIN state: if a PIN is set "
-                       "now, it is the one you typed: save it in step 2 and restart",
+                       "now, it is the one you typed: save it in step 2, switch the button reset off, and restart",
         }[outcome], outcome=outcome)
 
     # ---- certificate (D2)
@@ -553,10 +568,11 @@ class Onboard:
             result = await ctx.call("action", {"siid": LICENCE_SIID, "aiid": LICENCE_AIID, "in": [
                 {"piid": LICENCE_PIID, "value": _compact({"session": session})}]}, key="licence_read",
                 period=READ_PERIOD)
-            licence = licence_from_reply(result)
+            licence, why = licence_from_reply(result)
             if licence is None:
-                log.info("licence read: unexpected reply, nothing stored")
-                return _no(502, "the robot's reply is not a licence object; nothing stored", shape=_shape(result))
+                log.info("licence read: unexpected reply (%s), nothing stored", why)
+                return _no(502, f"the robot's reply is not a licence object ({why}); nothing stored",
+                           reason=why, shape=_shape(result))
             self._secret_dir("secrets")
             self.store.write_atomic(BACKUP_FILE, _compact(licence).encode())
             token = secrets.token_urlsafe(32)

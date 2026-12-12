@@ -324,6 +324,29 @@ def test_three_failed_clips_in_a_row_stop_the_loop_until_the_next_request(tmp_pa
     run(go())
 
 
+def test_old_segments_are_never_served_once_clips_fail(tmp_path, fast, monkeypatch):
+    script = iter([True] + [False] * 6)  # one good clip, then the robot stops recording (issue #14: after a reboot)
+
+    async def clip(self, session, name):
+        if not next(script):
+            raise camera.ClipFailed("upload request answered code -2")
+        await self._segment(name, b"\x00" * 64, 10.0)
+
+    async def go():
+        robot, cam = fake_camera(tmp_path, bot_answer)
+        monkeypatch.setattr(camera.Camera, "_clip", clip)
+        monkeypatch.setattr(camera, "FIRST_SEGMENT_WAIT", 3.0)
+        cam.hit()
+        cam.start()
+        await until(lambda: cam.segments)
+        await until(lambda: not cam.running)
+        assert cam.segments == [] and not list(cam.live.glob("s*.ts"))
+        assert (await cam.handle("GET", "s0.ts"))[0] == 404
+        status, body, _ = await cam.handle("GET", "index.m3u8")  # a new loop starts and fails too
+        assert status == 503 and "in a row" in body["error"]
+    run(go())
+
+
 def test_a_good_clip_resets_the_failure_count(tmp_path, fast, monkeypatch):
     script = iter([False, False, True, False, False, True, False, False, False, True])
     calls = []

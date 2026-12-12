@@ -62,6 +62,7 @@ HUB_RT_URL = f"http://127.0.0.1:{_HUB_DEFAULTS['flv_port']}/live.flv"  # H1: rt_
 # DNS names of the video stack (VIDEO §5.3)
 STUN_NAMES = ("stun.iotcloud.tencentiotcloud.com", "stun.iotcloud.tencentdevices.com", "iot-stun.tencentiotcloud.com")
 GATEWAY_NAME = "ap-singapore.gateway.iotvideo.tencentcs.com"
+GATEWAY_PORT = hub.gateway.PORT
 
 
 def binds(cfg, host):
@@ -102,6 +103,8 @@ def port_list(cfg, setup_mode):
             out.append((cfg.api_port, "tcp", local))
         if cfg.hub:
             out += [(HUB_PORTS[0][0], "tcp", ""), (HUB_PORTS[1][0], "udp", adv), (HUB_PORTS[2][0], "tcp", "127.0.0.1")]
+            if cfg.hub_gateway != "off":
+                out.append((GATEWAY_PORT, "tcp", adv))
     if cfg.dns == "on":
         out.append((53, "udp", local))
     return [p for p in out if p[0]]
@@ -423,7 +426,7 @@ class SetupRoutes:
 
 # ---------------------------------------------------------------- hub and DNS
 
-async def start_hub(cfg, bind):
+async def start_hub(cfg, bind, state=""):
     """hub.start_embedded with the add-on options; never raises (a bad option shows as a failed status)."""
     try:
         secret = hub.decode_secret(cfg.tx_device_secret)
@@ -431,14 +434,14 @@ async def start_hub(cfg, bind):
         secret = b""  # start_embedded then fails by name ("secret"), never by value
     hcfg = hub.HubConfig(product_key=cfg.tx_product_key, device_name=cfg.tx_device_name, device_secret_file="",
                          stun_ips=[cfg.advertise_host], device_ip=cfg.device_ip, passthrough=cfg.hub_passthrough,
-                         log_level=cfg.log_level)
+                         log_level=cfg.log_level, gateway=cfg.hub_gateway, gateway_state=state)
     return await hub.start_embedded(hcfg, secret, mqtt_host=bind)
 
 
 async def _restart_hub(app, ip, bind):
     """H1: the hub reads device_ip once; the first robot CONNECT gives it, so the hub starts again with it."""
     await app.hub.stop()
-    app.hub = await start_hub(dataclasses.replace(app.cfg, device_ip=ip), bind)
+    app.hub = await start_hub(dataclasses.replace(app.cfg, device_ip=ip), bind, app.hub_state)
 
 
 async def start_dns(cfg, names, bind):
@@ -656,9 +659,10 @@ async def start(cfg, root, host=None):
         app.uploads = await uploads.serve(where["uploads"], cfg.upload_http_port, app.uploads_router)  # plain HTTP
         app.held.add((cfg.upload_http_port, "tcp"))
         if cfg.hub:
-            app.hub = await start_hub(cfg, where["hub_mqtt"])
+            app.hub_state = os.path.join(root, "hub_gateway_on")  # VIDEO §5.8: the robot holds our gateway setting
+            app.hub = await start_hub(cfg, where["hub_mqtt"], app.hub_state)
             if app.hub.status.state == "running":
-                app.held |= set(HUB_PORTS)
+                app.held |= set(HUB_PORTS) | ({(GATEWAY_PORT, "tcp")} if app.hub.gw is not None else set())
     if cfg.dns == "on":
         app.dns, app.dns_error = await start_dns(cfg, [] if setup_mode else dns_names(cfg), where["dns"])
         if app.dns is not None:

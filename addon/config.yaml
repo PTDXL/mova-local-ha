@@ -1,6 +1,6 @@
 # Kept flat (one "key: value" per line, values quoted) so tests/test_addon_packaging.py can read it without a YAML library.
 name: "MOVA Local"
-version: "0.3.13+lv.1"
+version: "0.3.16+lv.1"
 slug: "mova_local"
 description: "Local stand-in for the MOVA cloud: robot MQTT broker, uploads, real-time video hub and a setup page"
 arch:
@@ -81,6 +81,7 @@ options:
   tx_device_secret: ""
   hub: false
   hub_passthrough: ""
+  hub_gateway: "off"
   dns: "off"
   log_level: "info"
 schema:
@@ -134,5 +135,6 @@ schema:
   tx_device_secret: "password?"
   hub: "bool"
   hub_passthrough: "str?"
+  hub_gateway: "list(off|on|reset)"
   dns: "list(off|on)"
   log_level: "list(debug|info|warning|error)"

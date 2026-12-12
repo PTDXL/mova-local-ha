@@ -74,7 +74,7 @@ The loop runs while viewers poll. Constants [observed]:
 - The upload deletes the robot's copy of the clip. That is wanted here: clips are throwaway.
 
 ### 4.3 HTTP endpoints (add-on web port 8099)
-- `GET /api/live/index.m3u8`: mark a viewer hit and start the loop if needed. If there are no segments yet, wait up to 25 s for the first one. Return an HLS v3 playlist with `TARGETDURATION` = longest segment + 1, `MEDIA-SEQUENCE` = index of the first listed segment, and one `EXTINF` per segment [observed].
+- `GET /api/live/index.m3u8`: mark a viewer hit and start the loop if needed. A new loop drops the segments of the last one, and a loop that stops on failed clips drops its own, so the playlist never lists an old clip as live. If there are no segments yet, wait up to 25 s for the first one; if none comes, answer 503 with the error. Return an HLS v3 playlist with `TARGETDURATION` = longest segment + 1, `MEDIA-SEQUENCE` = index of the first listed segment, and one `EXTINF` per segment [observed].
 - `GET /api/live/s<N>.ts`: mark a viewer hit and serve the segment as `video/mp2t`, or 404 [observed].
 - `GET /api/live/status`: `{"running", "segments", "seq", "error"}` [observed].
 
@@ -102,7 +102,7 @@ Point these names at `<HUB_IP>`:
 |---|---|---|
 | `<pk lowercased>.ap-bangkok.iothub.tencentdevices.com` | TCP 8883 | SDK MQTT |
 | `stun.iotcloud.tencentiotcloud.com`, `stun.iotcloud.tencentdevices.com`, `iot-stun.tencentiotcloud.com` | UDP 20002 | STUN |
-| `ap-singapore.gateway.iotvideo.tencentcs.com` | 443 | gateway; its TLS fails locally, and the SDK only logs that [unverified] |
+| `ap-singapore.gateway.iotvideo.tencentcs.com` | 443 | gateway; its TLS fails locally. The V50's SDK only logs that; some models need it (§5.8) |
 
 - The SDK has hard-coded fallback IPs for its MQTT host (listed in . Block them at the firewall.
 - Allow robot → `<HUB_IP>`.
@@ -173,6 +173,18 @@ Our client, `python -m mova_local.hub.xnet` [observed; runs against the robot si
 - Close (under a lock): `viewers -= 1`. If it reaches 0: cancel the keep-alive and send aiid 1 piid 1 `{"operType":"monitor","operation":"end", <same extra fields>, "session":S}`. Log failures, don't raise.
 - Measured: HA snapshot 3.6 s; first HA HLS segment after 8.8 s; 70-85 s continuous viewing; start/end pairs clean [unverified].
 - Each add-on rebuild or restart drops the robot's MQTT link for about 30 s [unverified].
+
+### 5.8 Local gateway (option `hub_gateway`)
+Some robots will not start video until their SDK reaches the Tencent gateway (`ap-singapore.gateway.iotvideo.tencentcs.com`, HTTPS): the Dreame X50 Ultra EU does this ([PR #13](https://github.com/JustAnotherPU/mova-local-ha/pull/13)). The SDK has a plain-HTTP gateway mode, and the hub can switch it to that mode and answer it. Found in the V50's SDK (2.4.50) and run in an emulator with no network [observed]; not yet run on an X50.
+- `hub_gateway: on`: 2 s after the SDK's first time request (`$sys/operation`), the hub publishes `{"method":"configureP2P","clientToken":"mova-local","params":{"gatewayhost":"<HUB_IP>","gatewayprotocol":"http"}}` on `$video/down/service/<PK>/<DN>`, once per connection. The SDK answers `configureP2PReply` (code 0) on `$video/up/service/<PK>/<DN>`.
+- Never send it in the same burst as the SUBACK: the V50's `vm_tx` then segfaults on every start (its handler runs before its own setup is done) [observed in the emulator].
+- The SDK saves the setting (`/data/image/upload/tc_iot_video_cfg.conf` in the emulator) and uses it again after a restart, before it connects to MQTT [observed in the emulator; on the robot: unverified].
+- It then POSTs to `<HUB_IP>` port 80 (always 80 in this mode). Bodies are base64 of AES-128-CBC (key = the first 16 characters of the device secret text, IV = sixteen ASCII `0`, zero padding). `X-TC-Signature` is an HMAC-SHA256 with the device secret text; the hub refuses a bad signature (401) and, with `device_ip` set, any other sender (403).
+- The hub answers 200 `{"RequestId","Payload"}`: `/v1/ntp` gets the time, `/v1/config/p2p` gets the same setting back (without it the SDK goes back to the Tencent gateway), `/v1/p2p/report` gives the hub the robot's xp2p info, and every other path gets no Payload, which the SDK takes as success.
+- `hub_gateway: reset` sends empty params instead, and `/v1/config/p2p` answers an empty Config. The SDK takes either, and on its next start calls the Tencent HTTPS gateway again [observed in the emulator]. The add-on remembers when the robot took the `on` setting (`/data/hub_gateway_on`), so `off` also sends the reset until the robot takes it. Before taking a robot back to the vendor cloud, uninstalling the add-on or changing the hub's IP: set `reset` (or `off`) and let the robot connect once (log line `gateway setting taken by the robot`).
+- A robot that needs the gateway before its first MQTT connection: let it reach the Tencent gateway once, so it connects to the hub and takes the setting, then block it again [inferred].
+- Port 80 must be free on the host. If it is busy, the hub runs without the gateway, does not send the `on` setting (so the robot is never pointed at a closed port), and its status line says so. A reset still goes out over MQTT.
+- The plain-HTTP mode is weaker than the HTTPS it replaces: requests are signed, but the SDK does not authenticate replies and the IV is fixed. Someone on your LAN who can see the traffic could replay an old time reply to the robot. The hub refuses replayed `/v1/p2p/report` requests.
 
 ## 6. Photos (optional feature) [unverified]
 1. Vendor init (aiid 7 piid 11 `{"session"}`), then PIN unlock.

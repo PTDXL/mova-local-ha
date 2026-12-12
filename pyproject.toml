@@ -1,6 +1,6 @@
 [project]
 name = "mova-local"
-version = "0.3.13+lv.1"
+version = "0.3.16+lv.1"
 description = "Local stand-in for the MOVA robot vacuum cloud, for Home Assistant"
 license = "MIT"
 requires-python = ">=3.12"

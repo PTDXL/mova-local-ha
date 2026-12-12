@@ -8,6 +8,7 @@ answers per the responder table, and the robot's SDK is its only client.
 import asyncio
 import json
 import logging
+import os
 import re
 import ssl
 import time
@@ -24,6 +25,9 @@ XP2P_INFO = re.compile(r"XP2P[A-Za-z0-9+/=]{1,4000}%[A-Za-z0-9._-]{1,32}")
 METHOD = re.compile(r"[A-Za-z0-9_]{1,64}")  # inferred: method names echoed back in <m>_reply
 MAX_DEPTH = 8  # inferred: how deep a report is searched for the xp2p value
 SELFTEST_TIMEOUT = 5.0  # inferred: a loopback handshake takes milliseconds; a hang counts as a failure
+# observed (emulator): a configureP2P in the same burst as the SUBACK segfaults vm_tx (its cs_comm handle is set
+# only after the subscription); sent 2 s after the SDK's first time request it is taken every time
+CONFIGURE_DELAY = 2.0
 
 
 def psk_context(identity, key, hint=None):
@@ -100,6 +104,16 @@ class TxBroker:
         self.xp2p_info = None
         self._at = None
         self._sessions = set()
+        self.gateway = None  # configureP2P params (gateway.params), sent once per session; None = send nothing
+        self.state_file = ""  # exists while the robot holds our "on" setting (so "off" can still undo it)
+
+    def note_xp2p(self, info):
+        """Keep a well-formed xp2p value (from an MQTT report or the gateway's /v1/p2p/report)."""
+        if isinstance(info, str) and XP2P_INFO.fullmatch(info):
+            self.xp2p_info, self._at = info, self._clock()  # never logged
+            log.info("xp2p info updated")
+        else:
+            log.warning("ignored a malformed _sys_xp2p_info")
 
     def age(self):
         """Seconds since the last xp2p report, or None."""
@@ -144,6 +158,10 @@ class TxBroker:
                 if pkt.packet_id in s.qos2_in:
                     return True
                 s.qos2_in.add(pkt.packet_id)
+            if pkt.topic == f"$sys/operation/{self.pk}/{self.dn}" and self.gateway is not None \
+                    and not getattr(s, "gateway_sent", False):
+                s.gateway_sent = True
+                asyncio.get_running_loop().call_later(CONFIGURE_DELAY, self._configure, s)
             try:
                 self.on_publish(pkt.topic, pkt.payload)
             except Exception:
@@ -168,6 +186,30 @@ class TxBroker:
             raise m.ProtocolError("packet type not accepted from a client")
         return True
 
+    def _configure(self, s):
+        """Once per session (the robot saves it to flash), never right after the SUBACK (CONFIGURE_DELAY)."""
+        down = f"$video/down/service/{self.pk}/{self.dn}"
+        qos = s.granted(down)
+        if qos is None or s.writer.is_closing() or s not in self._sessions:
+            return
+        s.publish(down, json.dumps({"method": "configureP2P", "clientToken": "mova-local", "params": self.gateway},
+                                   separators=(",", ":")).encode(), qos)
+
+    def _taken(self):
+        """The robot took our setting: remember an "on" setting on disk, forget it after a reset."""
+        if not self.state_file:
+            return
+        try:
+            if self.gateway:
+                with open(self.state_file, "w") as f:
+                    f.write("on\n")
+                log.info("gateway: the robot now uses the hub; set hub_gateway to reset before leaving")
+            elif os.path.exists(self.state_file):
+                os.remove(self.state_file)
+                log.info("gateway: the robot is back on the Tencent gateway")
+        except OSError as e:
+            log.warning("gateway state not saved: %s", type(e).__name__)
+
     def _send(self, topic, body):
         payload = json.dumps(body, separators=(",", ":")).encode()
         for s in list(self._sessions):
@@ -183,12 +225,14 @@ class TxBroker:
             msg = None
         info = find_xp2p(msg)
         if info is not None:
-            if isinstance(info, str) and XP2P_INFO.fullmatch(info):
-                self.xp2p_info, self._at = info, self._clock()  # never logged
-                log.info("xp2p info updated")
-            else:
-                log.warning("ignored a malformed _sys_xp2p_info")
+            self.note_xp2p(info)
         pk, dn = self.pk, self.dn
+        if topic == f"$video/up/service/{pk}/{dn}" and isinstance(msg, dict) and msg.get("method") == "configureP2PReply":
+            taken = msg.get("code") == 0
+            log.info("gateway setting %s by the robot", "taken" if taken else "refused")
+            if taken:
+                self._taken()
+            return
         if topic == f"$sys/operation/{pk}/{dn}":
             now = self._wall()
             ms = int(now * 1000)

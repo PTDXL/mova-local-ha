@@ -40,7 +40,8 @@ from dataclasses import dataclass, field
 
 from .. import httpd
 from ..guard import TX_ID, TX_SECRET_MIN
-from . import stun
+from . import gateway, stun
+from .gateway import PORT as GATEWAY_PORT
 from .flv import Flv
 from .mqtt import TxBroker, psk_context, psk_selftest
 from .router import Router, parse_passthrough
@@ -70,6 +71,9 @@ class HubConfig:
     passthrough: str = ""  # host:port for other 8883 peers (C4); "" = they are closed
     psk_hint: str = "tx"  # [inferred] the identity hint of the working setup; "" = none (Q3)
     log_level: str = "info"
+    gateway: str = "off"  # VIDEO §5.8: "on" = answer the SDK's gateway calls here, "reset" = undo that, "off"
+    gateway_port: int = GATEWAY_PORT  # 0 only in tests
+    gateway_state: str = ""  # file kept while the robot holds our "on" setting; "" = not tracked
 
 
 def _ipv4(v):
@@ -105,8 +109,11 @@ CHECKS = {
     "passthrough": lambda v: v == "" or _passthrough(v),
     "psk_hint": lambda v: isinstance(v, str) and len(v) <= 128 and v.isascii() and v.isprintable(),
     "log_level": lambda v: v in ("debug", "info", "warning", "error"),
+    "gateway": lambda v: v in gateway.MODES,
+    "gateway_state": lambda v: isinstance(v, str),
     # 0 = any free port: tests and start_embedded only; load() refuses it
-    **{name: (lambda v: type(v) is int and 0 <= v <= 65535) for name in ("mqtt_port", "stun_port", "flv_port")},
+    **{name: (lambda v: type(v) is int and 0 <= v <= 65535) for name in ("mqtt_port", "stun_port", "flv_port",
+                                                                               "gateway_port")},
 }
 
 
@@ -128,7 +135,7 @@ def load(path):
                 or f.default_factory is not dataclasses.MISSING}
     errors += [f"{name}: required ({hints.get(name, 'see the docs')})" for name in CHECKS
                if name not in raw and name not in defaults]
-    bad = invalid(raw) + [p for p in ("mqtt_port", "stun_port", "flv_port") if raw.get(p) == 0]
+    bad = invalid(raw) + [p for p in ("mqtt_port", "stun_port", "flv_port", "gateway_port") if raw.get(p) == 0]
     errors += [f"{name}: invalid value" + (f" (needs {hints[name]})" if name in hints else "") for name in bad]
     if errors:
         raise HubConfigError("; ".join(errors))
@@ -173,7 +180,7 @@ class Hub:
         self.cfg = cfg
         self.status = Status()
         self.broker = TxBroker(cfg.product_key, cfg.device_name)
-        self.router = self.mqtt = self.flv = self.stun = None
+        self.router = self.mqtt = self.flv = self.stun = self.gw = None
         self.udp = []
         self._closing, self._done, self._task = False, asyncio.Event(), None
 
@@ -199,6 +206,8 @@ class Hub:
             t.close()
         if self.flv is not None:
             await httpd.stop(self.flv)
+        if self.gw is not None:
+            await httpd.stop(self.gw)
         if self.mqtt is not None:
             self.mqtt.close()
             self.router.close()
@@ -209,6 +218,32 @@ class Hub:
 
 
 stop = Hub.stop
+
+
+async def _start_gateway(hub, cfg, secret):
+    """VIDEO §5.8. Never fails the hub: a busy port 80 only means no answers there. The configureP2P params are
+    set only once the port is open ("on"), so the robot is never pointed at a closed port; a reset needs no port."""
+    mode = cfg.gateway
+    if mode == "off" and cfg.gateway_state and os.path.exists(cfg.gateway_state):
+        mode = "reset"  # the robot still holds our "on" setting: undo it rather than strand it
+        log.warning("the robot still uses the hub as its gateway; sending it back to the Tencent gateway")
+    params = gateway.params(mode, cfg.stun_ips[0])
+    hub.broker.state_file = cfg.gateway_state
+    if params is None:
+        return ""
+    if cfg.gateway != "off":
+        # shortcut: the secret text is rebuilt from the PSK bytes, so a non-canonical base64 secret fails the
+        # signature check (Tencent issues canonical ones); pass the option's text through if that ever happens
+        gw = gateway.Gateway(hub.broker, cfg.stun_ips[0], base64.b64encode(secret).decode(), cfg.device_ip, params)
+        try:
+            hub.gw = await gateway.serve(cfg.stun_ips[0], cfg.gateway_port, gw)
+        except OSError as e:
+            log.error("gateway port %s:%s could not open (%s)", cfg.stun_ips[0], cfg.gateway_port,
+                      e.strerror or type(e).__name__)
+            if mode == "on":
+                return f"; gateway off: port {cfg.gateway_port} could not open"
+    hub.broker.gateway = params
+    return f"; gateway {mode}"
 
 
 async def start_embedded(cfg, secret, *, mqtt_host=None):
@@ -243,6 +278,8 @@ async def start_embedded(cfg, secret, *, mqtt_host=None):
     except OSError as e:
         await hub._close("failed", f"real-time video off: the {what} could not open ({e.strerror or type(e).__name__})")
         return hub
-    hub.status = Status("running", True, "real-time video on")
-    log.info("hub running: MQTT %s, STUN %s, HTTP %s:%s", cfg.mqtt_port, cfg.stun_port, cfg.http_host, cfg.flv_port)
+    line = await _start_gateway(hub, cfg, secret)
+    hub.status = Status("running", True, "real-time video on" + line)
+    log.info("hub running: MQTT %s, STUN %s, HTTP %s:%s, gateway %s", cfg.mqtt_port, cfg.stun_port, cfg.http_host,
+             cfg.flv_port, cfg.gateway)
     return hub
