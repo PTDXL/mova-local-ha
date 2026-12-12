@@ -2,7 +2,7 @@
 
 Earlier versions, from 0.1.6 (public on 5 December 2026), are in the git history.
 
-## 0.3.16+lv.1 (experimental fork, not released upstream)
+## 0.3.16-lv1 (experimental fork, not released upstream)
 
 New option `camera_linkvisual` (default off): three `ha`-class routes that start, end and read a LinkVisual (Alibaba) monitor for an outside client such as a fork of [dreame-live-camera](https://github.com/felixsteghofer/dreame-live-camera). `POST /api/linkvisual/start` with `{"channelId": "<iotId>"}` verifies the PIN, starts the monitor with `token "alify"`, `area "4"` and that channelId, and keeps it alive; `POST /api/linkvisual/stop` ends it; `GET /api/linkvisual/state` reads 10001.1. The add-on itself sends nothing to any cloud; the client does the Alibaba signaling and receives the video over LAN UDP, and the robot must reach the Alibaba IoT MQTT for it. The guard is unchanged (no 10001/7, no 4/1100). See docs/VIDEO.md §8.
 
