@@ -206,7 +206,7 @@ Near-live clips need only `ffmpeg`. Real-time video also needs the hub: turn on 
 
 The hub listens on port 8883. If another add-on already uses that port, move it to another host port and set `hub_passthrough` to `host:port`; the hub then forwards that add-on's clients to it.
 
-## 8. LinkVisual monitor for an outside client (experimental, option `camera_linkvisual`) [unverified on Dreame]
+## 8. LinkVisual monitor for an outside client (experimental, option `camera_linkvisual`) [observed on `dreame.vacuum.r2338a`]
 
 Robots on the Alibaba licence (`ali`) can stream real-time video with LinkVisual: the client asks Alibaba for a
 stream (`/vision/customer/stream/query`), exchanges an offer and answer over Alibaba's WSS signaling, and the robot
@@ -229,3 +229,33 @@ Alibaba identity, the stream query and the signaling), and the robot must be all
 (`iot-auth-global.aliyuncs.com` and its `*.iot-as-mqtt.<region>.aliyuncs.com` shard, TCP 443). The video stays on
 the LAN as long as the direct path works.
 
+### 8.1 Observed on `dreame.vacuum.r2338a` (EU, firmware 4.3.9_1574, 12-12-2026) [observed]
+
+- With this route, the dreame-live-camera fork (PTDXL/dreame-live-camera, branch `mova-local-transport`) showed
+  live video in Home Assistant: about 80 kB/s over LAN UDP, 0 bytes through the relay. The robot's internet traffic
+  during a session was a few kB of signaling on TCP 443.
+- Once allowed, the robot keeps a standing MQTT connection to its Alibaba IoT endpoint (TCP 443), also between
+  sessions.
+- The robot first tries a relay on TCP 8000 and STUN on UDP 3478/3480. If the relay SYN is silently dropped, the
+  robot stops the LAN video after about 4 s. If the firewall rejects it with a TCP RST, the LAN video keeps running.
+  So reject TCP 8000, do not drop it.
+- Reading 10001.1 answers `-1`, so `GET /api/linkvisual/state` cannot tell whether the camera is open. The client
+  treats that as closed.
+- Its first UDP packet to the client is blocked by an inter-VLAN default deny. The client's packets to the robot
+  open the firewall state, so no extra rule was needed.
+
+### 8.2 What fully local would take
+
+This route is not local-only: the signaling needs Alibaba. The options, as far as known:
+
+1. **Answer the robot's Alibaba connection locally** (a local `iot-auth` and IoT MQTT that send the offer). Blocked:
+   the real endpoints chain to the public GlobalSign root, and the r2338a dropped the TLS handshake with any other
+   certificate we offered (tested 10-12-2026, including the Dreame app certificate) [observed]. Needs a certificate
+   the robot trusts for those names, which nobody outside the vendor has.
+2. **Catch the relay stream locally** (redirect TCP 8000). The relay is not plain RTMP: ffmpeg fails the handshake
+   [observed]. And the session still starts through Alibaba signaling, so this would not remove the cloud anyway.
+3. **Switch the robot to Tencent (`tx`) with the local hub (§5).** The only documented fully local real-time path.
+   Unknown on the r2338a: whether its older camera stack (no 10001.11) ships `vm_tx` at all. On a US X50 the robot
+   did not pick up a `tx` licence (issue #2). The switch overwrites the licence file, so back up the Ali licence
+   first (§5.2); rollback is [unverified].
+4. **Root the robot** and read the video on the device. Out of scope here.
