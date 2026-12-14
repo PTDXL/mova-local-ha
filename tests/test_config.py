@@ -30,6 +30,7 @@ def test_defaults_with_only_required(tmp_path):
     assert cfg.upload_http_port == 19980
     assert cfg.web_port == 8099
     assert cfg.mqtt_port == 1883
+    assert cfg.hub_gateway_port == 80
     assert cfg.discovery_prefix == "homeassistant"
     assert cfg.discovery_set == "all"
     assert cfg.synthetic_iframe is False
@@ -91,15 +92,24 @@ def test_hub_passthrough_bad(tmp_path, value):
     {"region": "e/u"}, {"device_model": "a+b"}, {"device_uid": "#"},
     {"camera_pin": 1234}, {"device_name": ""}, {"advertise_host": 5},
     {"integration_api": "false"}, {"hub": 1}, {"camera_pin_change": "true"}, {"camera_pin_remove": 1}, {"dns": "yes"}, {"dns": False}, {"hub_passthrough": 5},
+    {"hub_gateway_port": 0}, {"hub_gateway_port": "80"},
 ])
 def test_bad_types(tmp_path, bad):
     with pytest.raises(ConfigError):
         load(write(tmp_path, {**REQUIRED, **bad}))
 
 
+@pytest.mark.parametrize("bad", ["127.0.0.1", "255.255.255.255", "224.0.0.251", "169.254.1.1"])
+def test_dns_check_resolver_is_a_server_the_robot_can_ask(tmp_path, bad):
+    with pytest.raises(ConfigError, match="dns_check_resolver: must be the address of a DNS server on the LAN"):
+        load(write(tmp_path, {**REQUIRED, "dns_check_resolver": bad}))
+    assert load(write(tmp_path, {**REQUIRED, "dns_check_resolver": "192.168.1.255"})).dns_check_resolver
+
+
 @pytest.mark.parametrize("bad", [
     {"bind_host": "0.0.0.0 "}, {"bind_host": "nas.example.test"}, {"bind_host": "::"},
     {"integration_host": "192.0.2.5:19973"}, {"integration_host": "0.0.0.0"},
+    {"dns_check_resolver": "adguard.lan"}, {"dns_check_resolver": "0.0.0.0"},
 ])
 def test_bind_and_integration_host_are_ipv4(tmp_path, bad):
     with pytest.raises(ConfigError, match=f"{next(iter(bad))}: must be empty or an IPv4 address"):

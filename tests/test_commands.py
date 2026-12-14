@@ -4,6 +4,9 @@ A fake robot runs the real guard on every call, so each test also proves the gua
 """
 import asyncio
 import json
+import logging
+
+import types
 
 import pytest
 
@@ -229,6 +232,20 @@ def test_select_writes(tmp_path, suffix, option, call):
     drive(tmp_path, PLAIN, body)
 
 
+@pytest.mark.parametrize("model, option, call", [
+    ("mova.vacuum.r2582a", "intensive", [prop(4, 50, '{"k":"CleanRoute","v":2}')]),
+    ("mova.vacuum.r2582a", "deep", [prop(4, 50, '{"k":"CleanRoute","v":3}')]),
+    ("dreame.vacuum.r2416", "deep", []),  # #29: four routes only where a user confirmed them
+])
+def test_four_routes_on_the_v50(tmp_path, model, option, call):
+    async def body(robot, cmd):
+        robot.cfg = types.SimpleNamespace(device_model=model)
+        cmd.select("cleaning_route", option.encode())
+        await settle(cmd, 0.15)
+        assert robot.calls == call
+    drive(tmp_path, PLAIN, body)
+
+
 def test_cleaning_mode_keeps_the_other_bytes_from_the_newest_value(tmp_path):
     async def body(robot, cmd):
         robot.cache[(4, 23)] = (0x7F1E01, 0)
@@ -340,6 +357,72 @@ def test_clean_segment_one_per_five_seconds(tmp_path):
         await settle(cmd)
         assert len(robot.calls) == 1
     drive_rooms(tmp_path, {}, body)
+
+
+SEGMENTS = {"8_3": 3, "8_5": 5, "8_7": 7}  # HA segment id -> room id of saved map 8
+
+
+def drive_segments(tmp_path, values, body, segments=SEGMENTS):
+    async def go():
+        robot = FakeRobot(tmp_path, values)
+        rooms = None if segments is None else frozenset(segments.values())
+        cmd = Commands(robot, rooms=lambda: rooms, segments=lambda: segments)
+        try:
+            await body(robot, cmd)
+        finally:
+            await cmd.stop()
+    run(go())
+
+
+def test_clean_segments_rooms_in_the_given_order(tmp_path):
+    async def body(robot, cmd):
+        cmd.clean_segments(b'["8_7", "8_3"]')  # HA publishes json_dumps of the segment ids
+        await settle(cmd)
+        assert robot.calls == [clean([7, 1, 2, 3, 1], [3, 1, 2, 3, 1])]  # as clean_segment: repeats 1, 4.4, 28.1
+    drive_segments(tmp_path, {(4, 4): 2, (28, 1): 27}, body)
+
+
+def test_clean_segments_leaves_out_ids_not_on_the_current_map(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+
+    async def body(robot, cmd):
+        cmd.clean_segments(b'["9_3", "8_5", "8_99"]')  # another saved map, then a room the map no longer has
+        await settle(cmd)
+        assert robot.calls == [clean([5, 1, 1, 2, 1])]
+    drive_segments(tmp_path, {}, body)
+    assert "2 of 3 segments not on the current map" in caplog.text
+
+
+@pytest.mark.parametrize("payload, segments", [
+    (b'["9_3"]', SEGMENTS),  # none on the current map
+    (b'[]', SEGMENTS),
+    (b'["8_3", 3]', SEGMENTS),  # not all strings
+    (b'["8_3", null]', SEGMENTS),
+    (b'{"segments": ["8_3"]}', SEGMENTS),
+    (b'{"8_3": "Kitchen"}', SEGMENTS),  # an object keyed by a known id is still not a list
+    (b'"8_3"', SEGMENTS),
+    (b'["8_3"', SEGMENTS),  # not JSON
+    (b'\xff', SEGMENTS),
+    (b'[' * 2000 + b']' * 2000, SEGMENTS),  # nested lists: not strings
+    (json.dumps(["8_3"] + [f"9_{i}" for i in range(commands.PAYLOAD_MAX // 8)]).encode(), SEGMENTS),  # too long
+    (b'["8_3", "8_3"]', SEGMENTS),  # not distinct: clean_segment refuses it
+    (b'["8_3"]', None),  # no map yet
+])
+def test_clean_segments_refused(tmp_path, payload, segments):
+    async def body(robot, cmd):
+        cmd.clean_segments(payload)
+        await settle(cmd, 0.1)
+        assert robot.calls == []
+    drive_segments(tmp_path, {}, body, segments)
+
+
+def test_clean_segments_shares_the_clean_segment_limit(tmp_path):
+    async def body(robot, cmd):
+        cmd.send_command(b'{"command":"clean_segment","segments":[3]}')
+        cmd.clean_segments(b'["8_5"]')
+        await settle(cmd)
+        assert robot.calls == [clean([3, 1, 1, 2, 1])]
+    drive_segments(tmp_path, {}, body)
 
 
 @pytest.mark.parametrize("payload", [

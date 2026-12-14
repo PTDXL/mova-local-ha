@@ -77,6 +77,10 @@ def test_other_queries_get_no_reply():
     assert reply_for("_sync.gen_tmp_presigned_url", {"indexes": [9]}, CFG, None, NOW) is None
 
 
+def test_dev_auth():
+    assert reply_for("dev_auth", {}, CFG, DID, NOW) == {"method": "dev_auth", "params": {"code": 200}}
+
+
 # end to end: robot asks, PUTs, integration downloads
 
 

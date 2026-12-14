@@ -17,6 +17,7 @@ log = logging.getLogger(__name__)
 
 AGENT_PORT = 20002
 UA = "xnet/1.0.0"
+NOT_READY = 75  # exit code of `live`/`pull` when no session opens (EX_TEMPFAIL): the hub answers 504, not 502
 HANDSHAKE_TIMEOUT = 15.0  # as the wrapper: 15 s to get ready
 RESEND = 0.5  # inferred: offer resend interval
 TICK = 0.005
@@ -41,6 +42,7 @@ class Session(asyncio.DatagramProtocol):
 
     def __init__(self, peer, agent):
         self.peer, self.agent = peer, agent
+        self.shown_agent = agent  # the agent as the peer reaches it: its STUN SOURCE-ADDRESS (a forwarded hub)
         self.peer_agent, self.peer_outer = info.peer_addrs(peer)
         self.sid = secrets.token_bytes(4)
         self.stage = asyncio.get_running_loop().create_future()  # set when the handshake completes
@@ -63,7 +65,7 @@ class Session(asyncio.DatagramProtocol):
             await asyncio.wait_for(s._handshake(), timeout)
         except (TimeoutError, OSError) as e:
             s.transport.close()
-            raise XnetError(f"handshake failed: {e or 'timeout'}") from None
+            raise XnetError(f"handshake failed: {str(e) or 'timeout'}") from None
         s.rx = Receiver(s._send, s._deliver, loop.time)
         s.tx = Sender(s._send, loop.time)
         s._ticker = loop.create_task(s._tick())
@@ -81,9 +83,9 @@ class Session(asyncio.DatagramProtocol):
         self.outer = self.outer or self.local  # inferred: the agent is ours and on the LAN; the local address will do
         while not self.stage.done():
             if not self.got_answer:
-                self._via_agent(self.peer_agent, wire.offer(0x0431, self.sid, self.agent, self.outer, self.local))
+                self._via_agent(self.peer_agent, wire.offer(0x0431, self.sid, self.shown_agent, self.outer, self.local))
                 self._direct(wire.message(0x0405))
-                self._via_agent(self.peer_outer, wire.offer(0x04FF, self.sid, self.agent, self.outer, self.local))
+                self._via_agent(self.peer_outer, wire.offer(0x04FF, self.sid, self.shown_agent, self.outer, self.local))
             else:
                 self._direct(wire.message(0x0401))
             try:
@@ -92,10 +94,10 @@ class Session(asyncio.DatagramProtocol):
                 pass
 
     def _via_agent(self, aim, msg):
-        self._send(wire.via_agent(self.peer_outer, aim, self.agent, self.outer, msg), self.agent)
+        self._send(wire.via_agent(self.peer_outer, aim, self.shown_agent, self.outer, msg), self.agent)
 
     def _direct(self, msg):
-        self._send(wire.direct(self.peer_outer, self.agent, self.outer, msg), self.peer_outer)
+        self._send(wire.direct(self.peer_outer, self.shown_agent, self.outer, msg), self.peer_outer)
 
     # --- datagrams ---
     def connection_made(self, transport):
@@ -110,6 +112,7 @@ class Session(asyncio.DatagramProtocol):
         if addr == self.agent and data[:2] == b"\x01\x01" and not self.stun.done():
             mapped = wire.stun_mapped(data)
             if mapped:
+                self.shown_agent = wire.stun_mapped(data, 4) or self.agent
                 self.stun.set_result(mapped)
             return
         kind = data[:2]

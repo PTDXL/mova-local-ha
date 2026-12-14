@@ -277,7 +277,7 @@ async def serve(host, port, state, command=None, camera=None, extras=None, say=N
         if cls is not None and not peer_allowed(req.peer, cls, device_ip):
             return _refused(cls)
         if camera is not None and path.startswith(LIVE):
-            return await camera.handle(req.method, path[len(LIVE):])
+            return await camera.handle(req.method, path[len(LIVE):], req.gone)
         if extras is not None and path.startswith(EXTRAS):
             return await _gated(req, lambda body: extras.handle(path[len(EXTRAS):], body))
         if say is not None and path == SAY:

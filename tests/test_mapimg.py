@@ -360,6 +360,13 @@ def test_segments_from_tail():
     assert mapimg.segments(None, task_open=True) == (None, None)
 
 
+def test_ha_segments_carry_the_map_id():
+    m = mapimg.build(make_frame("A", map_id=12), "A")
+    segments = mapimg.ha_segments(m)
+    assert list(segments) == [f"12_{A_ID}", f"12_{B_ID}"]
+    assert all(segments[f"12_{rid}"] is m.rooms[str(rid)] for rid in (A_ID, B_ID))
+
+
 def test_current_room():
     m = mapimg.build(make_frame("A"), "A")
     in_a = (LEFT + 2 * GRID + 10, TOP + 2 * GRID + 10)

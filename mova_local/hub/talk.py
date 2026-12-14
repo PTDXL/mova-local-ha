@@ -83,8 +83,8 @@ class LiveTalk:
 
 
 def talker(cfg, info, agent_port, source):
-    return [sys.executable, "-m", "mova_local.hub.xnet", "talk", info, f"{cfg.stun_ips[0]}:{agent_port}", source,
-            cfg.product_key, cfg.device_name]
+    agent = f"{cfg.bind_ip or cfg.stun_ips[0]}:{agent_port}"
+    return [sys.executable, "-m", "mova_local.hub.xnet", "talk", info, agent, source, cfg.product_key, cfg.device_name]
 
 
 def result(stderr):

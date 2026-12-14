@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import json
+import time
 
 import pytest
 from conftest import http_request
@@ -15,13 +16,16 @@ FLV = b"FLV\x01\x05" + b"\x00" * 4000
 
 
 @contextlib.asynccontextmanager
-async def fake_hub(status=200, pieces=50, first=None, hang=False):
+async def fake_hub(status=200, pieces=50, first=None, hang=False, quiet=False, delay=0):
     """Stands in for the hub's /live.flv: streams pieces until the client goes, or answers status.
-    first: the status of the first request only (then status). hang: never answer (a puller still waiting)."""
+    first: the status of the first request only (then status). hang: never answer (a puller still waiting).
+    quiet: after the pieces, send nothing more and do not end (the robot after a monitor end).
+    delay: seconds before each answer (a pull the robot leaves unanswered)."""
     seen = {"requests": 0, "closed": 0}
 
     async def handle(req):
         seen["requests"] += 1
+        await asyncio.sleep(delay)
         if hang:
             await asyncio.sleep(3600)
         if first is not None and seen["requests"] == 1:
@@ -32,7 +36,10 @@ async def fake_hub(status=200, pieces=50, first=None, hang=False):
 
         async def read():
             await asyncio.sleep(0.01)
-            return next(left, b"")
+            piece = next(left, b"")
+            if not piece and quiet:
+                await asyncio.sleep(3600)
+            return piece
 
         async def close():
             seen["closed"] += 1
@@ -137,14 +144,53 @@ def test_failed_start_lets_the_next_viewer_start_again(tls_files, tmp_path):
     run(go())
 
 
+def test_a_viewer_leaving_a_quiet_stream_ends_the_monitor_at_once(tls_files, tmp_path):
+    """After a monitor end the robot sends nothing more. A viewer that leaves then is released at once, not when the
+    hub read times out (RT_READ_TIMEOUT): until then the hub's puller holds the robot's one video connection."""
+    async def go():
+        async with fake_hub(pieces=0, quiet=True) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                status, _, r, w = await open_flv(app)
+                assert status == 200 and await r.readexactly(len(FLV)) == FLV
+                w.close()  # the viewer leaves while the hub sends nothing
+                await until(lambda: len(monitors(seen)) == 2, timeout=3)
+                assert app.camera.viewers == 0
+                bot.cancel()
+    run(go())
+
+
+def test_a_viewer_leaving_during_the_start_stops_the_pulls(tls_files, tmp_path):
+    """A client that gives up during the start (HA's 6 s warm-up call) must not keep the robot's video for the rest
+    of the start: the voice was refused meanwhile ("real-time video is open")."""
+    async def go():
+        async with fake_hub(status=502, delay=0.2) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                port = app.web.sockets[0].getsockname()[1]
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                w.write(b"GET /api/live/rt.flv HTTP/1.1\r\nHost: addon\r\n\r\n")
+                await w.drain()
+                await until(lambda: hub["requests"] >= 2)
+                w.close()  # the client gives up during the start
+                await until(lambda: len(monitors(seen)) == 2, timeout=2)  # before: every pull, about 6 s
+                assert app.camera.viewers == 0 and hub["requests"] <= 4
+                bot.cancel()
+    run(go())
+
+
 def test_hub_error_gives_502_and_ends_the_monitor(tls_files, tmp_path):
     async def go():
         async with fake_hub(status=503) as (url, hub):
             async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
                 seen = []
                 bot = asyncio.create_task(robot_side(app, c, seen))
-                status, _, _, w = await open_flv(app)
+                status, head, r, w = await open_flv(app)
                 assert status == 502 and hub["requests"] == 1
+                n = int(next(x.split(":")[1] for x in head.split("\r\n") if x.lower().startswith("content-length:")))
+                assert b"has not registered" in await asyncio.wait_for(r.readexactly(n), 5)  # live 14/12
                 assert [v["operation"] for v in monitors(seen)] == ["start", "end"] and app.camera.viewers == 0
                 w.close()
                 bot.cancel()
@@ -309,14 +355,98 @@ def test_a_cold_start_502_is_retried_once_on_the_same_monitor(tls_files, tmp_pat
     run(go())
 
 
-def test_a_502_twice_gives_502_and_ends_the_monitor(tls_files, tmp_path):
+def test_an_unreachable_video_service_is_retried_and_named(tls_files, tmp_path, monkeypatch):
+    """Hub 504 (the robot's video service is reconnecting after its Wi-Fi did, live 13/12): retried like a 502, as
+    the robot may report its new address meanwhile, then named in the answer instead of Do Not Disturb."""
+    monkeypatch.setattr(camera, "RT_ATTEMPTS", 3)
+
+    async def go():
+        async with fake_hub(status=504) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                status, head, r, w = await open_flv(app)
+                n = int(next(x.split(":")[1] for x in head.split("\r\n") if x.lower().startswith("content-length:")))
+                body = await asyncio.wait_for(r.readexactly(n), 5)
+                assert status == 502 and hub["requests"] == 3
+                assert b"reconnecting" in body and b"Do Not Disturb" not in body
+                assert [v["operation"] for v in monitors(seen)] == ["start", "end"] and app.camera.viewers == 0
+                w.close()
+                bot.cancel()
+    run(go())
+
+
+def test_an_unreachable_video_service_is_named_at_real_timing(tls_files, tmp_path, monkeypatch):
+    """At 1/10 of the real timing (15 s handshake before each 504, RT_TOTAL 27 s), the pull after the first 504
+    runs out of time; the answer still names the cause (Fable review of 0.3.17)."""
+    monkeypatch.setattr(camera, "RT_TOTAL", 2.7)
+    monkeypatch.setattr(camera, "RT_LAST_READ", 0.2)
+    monkeypatch.setattr(camera, "RT_READ_TIMEOUT", 2.0)
+
+    async def go():
+        async with fake_hub(status=504, delay=1.55) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                status, head, r, w = await open_flv(app)
+                n = int(next(x.split(":")[1] for x in head.split("\r\n") if x.lower().startswith("content-length:")))
+                body = await asyncio.wait_for(r.readexactly(n), 5)
+                assert status == 502 and b"reconnecting" in body, body
+                await until(lambda: len(monitors(seen)) == 2)
+                assert app.camera.viewers == 0
+                w.close()
+                bot.cancel()
+    run(go())
+
+
+def test_a_502_on_every_try_gives_502_and_ends_the_monitor(tls_files, tmp_path):
     async def go():
         async with fake_hub(status=502) as (url, hub):
             async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
                 seen = []
                 bot = asyncio.create_task(robot_side(app, c, seen))
                 status, _, _, w = await open_flv(app)
-                assert status == 502 and hub["requests"] == 2
+                assert status == 502 and hub["requests"] == camera.RT_ATTEMPTS
+                assert [v["operation"] for v in monitors(seen)] == ["start", "end"] and app.camera.viewers == 0
+                w.close()
+                bot.cancel()
+    run(go())
+
+
+def test_no_pull_after_rt_total_counting_the_dreame_wait_for_the_hub(tls_files, tmp_path, monkeypatch):
+    """A Dreame robot's video SDK reaches the hub only after the monitor start (hub 503, retried every 2 s). That
+    wait counts in RT_TOTAL: Home Assistant's 30 s run from the request, not from the first pull."""
+    monkeypatch.setattr(camera, "RT_TOTAL", 1.0)
+
+    async def go():
+        async with fake_hub(first=503, status=502) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                app.camera.tx_channel = "PK/DN"
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                status, _, _, w = await open_flv(app)
+                assert status == 502 and hub["requests"] == 2  # the 503, then one pull: 2 s gone already
+                assert [v["operation"] for v in monitors(seen)] == ["start", "end"] and app.camera.viewers == 0
+                w.close()
+                bot.cancel()
+    run(go())
+
+
+def test_the_last_pull_read_ends_with_rt_total(tls_files, tmp_path, monkeypatch):
+    """The hub read of a pull counts in RT_TOTAL (review of #19): a pull the hub leaves unanswered ends the start at
+    RT_TOTAL, not RT_READ_TIMEOUT (20 s) later, past Home Assistant's 30 s."""
+    monkeypatch.setattr(camera, "RT_TOTAL", 1.0)
+    monkeypatch.setattr(camera, "RT_LAST_READ", 0.3)
+
+    async def go():
+        async with fake_hub(hang=True) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                t0 = time.monotonic()
+                status, _, _, w = await open_flv(app)  # open_flv gives up after 5 s
+                assert status == 502 and time.monotonic() - t0 < 3
+                await until(lambda: len(monitors(seen)) == 2)
                 assert [v["operation"] for v in monitors(seen)] == ["start", "end"] and app.camera.viewers == 0
                 w.close()
                 bot.cancel()

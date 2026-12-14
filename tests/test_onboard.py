@@ -39,10 +39,14 @@ def read_reply(licence, as_string=True):
 class FakeCtx:
     """ctx.call through the real guard with the INTERNAL origin; records the canonical params that would go out."""
 
-    def __init__(self, store, state=6, task=0, paused=0, read=None, push="reply"):
+    def __init__(self, store, state=6, task=0, paused=0, read=None, push="reply", vendor="follow", cached=None):
         self.guard = Guard(store)
         self.sent, self.raw = [], []
         self.state, self.task, self.paused, self.read, self.push = state, task, paused, read, push
+        self.vendor, self.cached, self.pushed = vendor, cached, None  # vendor: 10001.11, "follow" = the last push
+
+    def value(self, siid, piid):
+        return self.cached if (siid, piid) == onboard.VENDOR_READ else None
 
     async def call(self, method, params, key=None, period=1.0):
         raw = json.dumps(params, separators=(",", ":"))  # what the caller sent, before the guard's canonical copy
@@ -50,11 +54,15 @@ class FakeCtx:
         self.sent.append((method, out))
         self.raw.append(raw)
         if method == "get_properties":
-            values = {(2, 1): self.state, (4, 7): self.task, (4, 17): self.paused}
+            vendor = json.dumps({"vendor": self.pushed or "ali", "initStatus": 1}) if self.vendor == "follow" \
+                else self.vendor
+            values = {(2, 1): self.state, (4, 7): self.task, (4, 17): self.paused, onboard.VENDOR_READ: vendor}
             return [{"siid": i["siid"], "piid": i["piid"], "code": 0, "value": values.get((i["siid"], i["piid"]), 0)}
                     for i in out]
         if method == "action":
             return self.read
+        if self.push != "refused":
+            self.pushed = out.get("vendor")
         if self.push == "hang":
             await asyncio.Event().wait()  # vendor_lic never answers (PROTOCOL §4.3)
         return {"code": -1} if self.push == "refused" else {"code": 0}
@@ -388,7 +396,9 @@ def test_switch_pushes_the_stored_values_byte_for_byte(tmp_path):
         ctx = FakeCtx(store)
         status, body, _ = await hit(ob, ctx, "POST", "/api/setup/licence/switch", {"confirm": "SWITCH"})
         assert status == 200 and body["sent"] is True and lic["deviceSecret"] not in json.dumps(body)
-        assert ctx.methods() == ["get_properties", "vendor_lic"]
+        assert ctx.methods() == ["get_properties", "vendor_lic", "get_properties"]
+        assert ctx.sent[2][1] == [{"siid": 10001, "piid": 11}]  # read back what the robot runs
+        assert body["robot_vendor"] == "tx" and body["taken"] is True
         assert {(i["siid"], i["piid"]) for i in ctx.sent[0][1]} == {(2, 1), (4, 7), (4, 17), (4, 1)}  # fresh read
         stored = json.dumps(lic, separators=(",", ":"))
         assert ctx.raw[1] == stored and json.dumps(ctx.sent[1][1], separators=(",", ":")) == stored
@@ -428,6 +438,66 @@ def test_switch_refused(tmp_path, case, status_):
                       paused=1 if case == "paused" else 0)
         status, out, _ = await hit(ob, ctx, "POST", "/api/setup/licence/switch", body)
         assert status == status_ and out["ok"] is False and "vendor_lic" not in ctx.methods()
+    run(go())
+
+
+def test_a_switch_the_robot_does_not_take_is_named(tmp_path, monkeypatch, caplog):
+    """#23: the P10 (and the US X50) accept vendor_lic and keep running their old licence."""
+    async def go():
+        monkeypatch.setattr(onboard, "SWITCH_WAIT", 0.2)
+        monkeypatch.setattr(onboard, "SWITCH_POLL", 0.02)
+        store, ob = setup(tmp_path)
+        await generated(ob, store)
+        store.write_atomic(g.LICENCE_BACKUP_FILE, json.dumps(ALI).encode())
+        ctx = FakeCtx(store, vendor='{"vendor":"ali","initStatus":1}')
+        with caplog.at_level(logging.INFO, logger=onboard.log.name):
+            status, body, _ = await hit(ob, ctx, "POST", "/api/setup/licence/switch", {"confirm": "SWITCH"})
+        assert status == 200 and body["sent"] is True and body["robot_vendor"] == "ali" and body["taken"] is False
+        assert ctx.methods().count("get_properties") > 2  # polled until SWITCH_WAIT ran out
+        assert "did not take the generated licence: it still runs vendor ali" in caplog.text
+        assert setup_json(store)["licence_robot_vendor"] == "ali"
+        _, st, _ = await hit(ob, None, "GET", "/api/setup/status")  # no ctx: the vendor read at the push
+        assert st["licence"]["active"] == "generated" and st["licence"]["robot_vendor"] == "ali"
+        assert st["licence"]["taken"] is False
+    run(go())
+
+
+@pytest.mark.parametrize("value,shown", [
+    ('{"vendor":"tx","initStatus":1}', "tx"), ({"vendor": "ali", "initStatus": 1}, "ali"),
+    ('{"vendor":"agora"}', "other"), ("", None), (0, None), ('{"initStatus":0}', None), ("not json", None),
+    ('{"vendor":""}', None), (None, None),
+])
+def test_robot_vendor_reads_10001_11(value, shown):
+    assert onboard.robot_vendor(value) == shown
+
+
+def test_status_reads_the_vendor_from_the_cache(tmp_path):
+    async def go():
+        store, ob = setup(tmp_path)
+        await generated(ob, store)
+        store.write_atomic("setup.json", json.dumps({**setup_json(store), "licence_active": "generated",
+                                                     "licence_robot_vendor": "tx"}).encode())
+        ctx = FakeCtx(store, cached='{"vendor":"ali","initStatus":1}')
+        _, st, _ = await hit(ob, ctx, "GET", "/api/setup/status")
+        assert st["licence"]["robot_vendor"] == "ali" and st["licence"]["taken"] is False  # the robot's word wins
+        _, st, _ = await hit(ob, FakeCtx(store, cached=""), "GET", "/api/setup/status")
+        assert st["licence"]["robot_vendor"] == "tx" and st["licence"]["taken"] is True
+        assert ctx.sent == []  # status reads no robot property itself
+    run(go())
+
+
+def test_a_switch_with_no_vendor_read_is_not_called_taken(tmp_path, monkeypatch):
+    async def go():
+        monkeypatch.setattr(onboard, "SWITCH_WAIT", 0.1)
+        monkeypatch.setattr(onboard, "SWITCH_POLL", 0.02)
+        store, ob = setup(tmp_path)
+        await generated(ob, store)
+        store.write_atomic(g.LICENCE_BACKUP_FILE, json.dumps(ALI).encode())
+        status, body, _ = await hit(ob, FakeCtx(store, vendor=""), "POST", "/api/setup/licence/switch",
+                                    {"confirm": "SWITCH"})
+        assert status == 200 and body["robot_vendor"] is None and body["taken"] is None
+        _, st, _ = await hit(ob, None, "GET", "/api/setup/status")
+        assert st["licence"]["taken"] is None
     run(go())
 
 
@@ -474,10 +544,12 @@ def test_rollback_pushes_the_backup_object_unchanged(tmp_path):
         ctx = FakeCtx(store)
         status, body, _ = await hit(ob, ctx, "POST", "/api/setup/licence/rollback", {"confirm": "ROLLBACK"})
         assert status == 200 and body["sent"] is True
-        pushed = ctx.sent[-1]
-        assert pushed[0] == "vendor_lic" and list(pushed[1]) == list(ALI)
+        assert body["robot_vendor"] == "ali" and body["taken"] is True
+        at = ctx.methods().index("vendor_lic")
+        pushed = ctx.sent[at]
+        assert list(pushed[1]) == list(ALI)
         stored = (store.root / g.LICENCE_BACKUP_FILE).read_bytes()
-        assert ctx.raw[-1].encode() == stored and json.dumps(pushed[1], separators=(",", ":")).encode() == stored
+        assert ctx.raw[at].encode() == stored and json.dumps(pushed[1], separators=(",", ":")).encode() == stored
         assert setup_json(store)["licence_active"] == "backup"
     run(go())
 
@@ -523,7 +595,8 @@ def test_status_and_logs_carry_no_secret(tmp_path, tls_files, caplog):
         assert status == 200
         assert body["licence"] == {"backup": True, "backup_fields": ["vendor", "licence", "n", "z"],
                                    "backup_vendor": "ali", "generated": True, "tx_product_key": lic["productKey"],
-                                   "from_options": False, "active": "backup", "download_pending": True}
+                                   "from_options": False, "active": "backup", "robot_vendor": "ali", "taken": True,
+                                   "download_pending": True}
         assert body["settings"]["camera_pin_set"] is True and body["settings"]["advertise_host"] == "192.0.2.10"
         assert body["certificate"]["set"] is True
         secrets = [PIN, lic["deviceSecret"], lic["deviceName"], "backup-placeholder-value", key.splitlines()[1]]
@@ -567,8 +640,13 @@ def test_routes_are_ingress_only_and_switch_reaches_the_robot(tls_files, tmp_pat
                 assert cmd["method"] == "vendor_lic" and list(cmd["params"].items()) == [
                     ("vendor", "tx"), ("productKey", s["tx_product_key"]), ("deviceName", s["tx_device_name"]),
                     ("deviceSecret", s["tx_device_secret"])]
+                cmd = await ctrl(c)  # after PUSH_WAIT: read back the licence the robot now runs
+                assert cmd["method"] == "get_properties"
+                assert [(i["siid"], i["piid"]) for i in cmd["params"]] == [(10001, 11)]
+                await reply(c, cmd["id"], [{"siid": 10001, "piid": 11, "code": 0,
+                                            "value": '{"vendor":"tx","initStatus":1}'}])
                 status, body = await task  # no reply from the robot: sent, not answered
-                assert status == 200 and body["reply"] is False
+                assert status == 200 and body["reply"] is False and body["taken"] is True
                 task = asyncio.create_task(post("/api/setup/licence/rollback", {"confirm": "ROLLBACK"}))
                 cmd = await ctrl(c)  # not rate-limited by the switch just before
                 await reply(c, cmd["id"], [{"siid": i["siid"], "piid": i["piid"], "code": 0,
@@ -576,7 +654,13 @@ def test_routes_are_ingress_only_and_switch_reaches_the_robot(tls_files, tmp_pat
                 cmd = await ctrl(c)
                 assert cmd["method"] == "vendor_lic" and list(cmd["params"].items()) == list(ALI.items())
                 await reply(c, cmd["id"], {"code": 0})
-                assert await task == (200, {"ok": True, "sent": True, "reply": True})
+                cmd = await ctrl(c)
+                assert cmd["method"] == "get_properties"
+                assert [(i["siid"], i["piid"]) for i in cmd["params"]] == [(10001, 11)]
+                await reply(c, cmd["id"], [{"siid": 10001, "piid": 11, "code": 0,
+                                            "value": '{"vendor":"ali","initStatus":1}'}])
+                assert await task == (200, {"ok": True, "sent": True, "reply": True, "robot_vendor": "ali",
+                                            "taken": True})
                 status, _, data = await http_request(port, "GET", "/api/state", tls=False)
                 assert s["tx_device_secret"] not in data.decode() and "backup-placeholder" not in data.decode()
             finally:

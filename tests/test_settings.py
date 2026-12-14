@@ -36,7 +36,7 @@ GROUP = 0x00031E00
 BASE = {(4, 50): a50(SmartHost=0, CleanRoute=1), (4, 26): 0, (4, 7): 0, (4, 23): GROUP}
 FULL = {
     **{st.PROPERTIES[s]: 0 for s in st.PLAIN_SWITCHES}, (4, 34): 1,
-    (4, 50): a50(SmartHost=0, BackWashType=1, ExtrFreq=7, SuperWash=0, MonitorPromptLevel=0,
+    (4, 50): a50(SmartHost=0, BackWashType=1, ExtrFreq=7, SuperWash=0, MonitorPromptLevel=0, CleanType=1,
                  **{v[1]: v[3] for v in st.AUTO_SWITCHES.values()}),
     (4, 22): 2, (4, 26): 0, (4, 7): 0, (4, 23): GROUP,
     (5, 4): dumps([task(1)]), (3, 3): dumps({"enable": False, "startTime": "23:00", "endTime": "06:00"}),
@@ -78,6 +78,7 @@ def auto(k, v):
     ("cleangenius_mode", {(28, 5): 2}, b"mop_after_vacuum", [write(28, 5, 3)]),
     ("voice_assistant_language", {(7, 10): ""}, b"french", [write(7, 10, "FR")]),
     ("mop_extend_frequency", {(4, 50): a50(ExtrFreq=7)}, b"high", [auto("ExtrFreq", 2)]),
+    ("mopping_type", {(4, 50): a50(CleanType=1)}, b"deep", [auto("CleanType", 2)]),
     ("volume", {(7, 1): 50}, b"35", [write(7, 1, 35)]),
     ("volume", {(7, 1): 50}, b"0.0", [write(7, 1, 0)]),
     # 4.23 byte 1 replaced, bytes 0 and 2 kept
@@ -516,6 +517,30 @@ def test_voice_language_options_from_7_15(listed, current, options, state):
     c = cache(props)
     assert st.options(c, "voice_assistant_language") == options
     assert st.state(c, "voice_assistant_language")[0] == state
+
+
+def test_mopping_type_only_without_a_cleaning_route():
+    prov = st.Settings()
+    c = cache({(4, 50): a50(CleanType=1)})  # r2257o: the integration showed accurate
+    assert {s for _, s, _ in prov.configs(SimpleNamespace(cache=c))} == {"mopping_type"}
+    assert st.ENTITIES["mopping_type"] == "select" and st.state(c, "mopping_type")[0] == "accurate"
+    c = cache({(4, 50): a50(CleanType=1, CleanRoute=1)})
+    assert "mopping_type" not in {s for _, s, _ in prov.configs(SimpleNamespace(cache=c))}
+
+
+@pytest.mark.parametrize("props, available", [
+    ({}, True),  # no task state known
+    ({(4, 1): 6, (4, 7): 0}, True),  # charging
+    ({(4, 1): 2, (4, 7): 1}, False),  # cleaning
+    ({(4, 1): 1, (4, 7): 6, (4, 17): 1}, False),  # paused
+    ({(4, 1): 18, (4, 7): 3}, False),  # room cleaning
+    ({(4, 1): 21}, False),  # fast mapping
+])
+def test_mopping_type_not_while_a_task_runs(props, available):
+    c = cache({(4, 50): a50(CleanType=1), **props})
+    assert st.available(c, "mopping_type") is available
+    calls = press(st.Settings(), FakeCtx({(4, 50): a50(CleanType=1), **props}), "select/mopping_type", b"deep")
+    assert bool(calls) is available  # refused while unavailable: nothing is sent
 
 
 def test_retired_suffixes_are_gone_and_their_successors_are_selects():

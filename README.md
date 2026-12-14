@@ -27,7 +27,7 @@ The robot stays on its stock firmware. To go back to the vendor cloud, you turn 
 
 ## Highlights
 
-- **Cleaning:** rooms, zones, go to point, spot clean, suction and mop modes, CleanGenius, shortcuts and schedules.
+- **Cleaning:** rooms (also by Home Assistant area with `vacuum.clean_area`, from Home Assistant 2026.5), zones, go to point, spot clean, suction and mop modes, CleanGenius, shortcuts and schedules.
 - **Map editing with a safety net:** no-go zones, walls, thresholds, carpets, furniture, room types, merge and split. The add-on backs up the map before every edit, and the restore was proven byte for byte on the robot.
 - **Station:** mop washing and drying, auto-empty, dust bag drying, detergent settings.
 - **Camera:** real-time video (864x480, 15 fps) through a peer-to-peer client written in plain Python, near-live clips, remote driving, camera patrols.
@@ -128,7 +128,7 @@ The debug endpoint has no password. It answers only through Home Assistant ingre
 
 - One firmware tested (V50 Ultra, 4.3.9). Several robots on one add-on: option `extra_robots`.
 - No firmware updates while the robot is local.
-- No real-time video during Do Not Disturb. After an add-on restart, video takes two to six minutes to come back, and now and then a stream opens with no picture.
+- No real-time video during Do Not Disturb. After an add-on restart, video takes two to six minutes to come back: the robot reconnects its Wi-Fi when the add-on goes away, and its video service registers again a minute or more later. Now and then a stream opens with no picture.
 - Undoing a room type does not last: the robot puts the old type back after the next clean. Restoring a map backup is the real undo.
 
 More in [docs/TESTED.md](docs/TESTED.md#known-limits).
@@ -165,7 +165,7 @@ The project is developed and tested on a MOVA V50 Ultra (`mova.vacuum.r2582a`, f
 | Dreame | `dreame.vacuum.r2338a` | [#10](https://github.com/JustAnotherPU/mova-local-ha/issues/10) |
 | Dreame X40 Ultra | `dreame.vacuum.r2449a` | a user's write-up |
 
-Dreame robots need `vendor: dreame` and `broker_port: 19973` ([docs/DOCKER.md](docs/DOCKER.md#dreame-robots)). Video works differently from model to model: near-live video works on the EU X50, not yet on the US X50 (#2). If you try another model, please open an issue with the result, good or bad.
+Dreame robots need `vendor: dreame` and `broker_port: 19973` ([docs/DOCKER.md](docs/DOCKER.md#dreame-robots)). Video works differently from model to model: near-live video works on the EU X50, not yet on the US X50 (#2). Real-time video needs the robot to take a new video licence, and the P10 Pro Ultra (#23) and the US X50 keep their old one: the setup page says so after the switch. If you try another model, please open an issue with the result, good or bad.
 </details>
 
 <details>

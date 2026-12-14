@@ -174,6 +174,65 @@ def test_clean_segment_accepts_room_of_the_saved_map(tls_files, tmp_path):
     run(go())
 
 
+def test_segments_and_clean_area(tls_files, tmp_path):
+    save(tmp_path)
+
+    async def go():
+        async with ha_ctx(tls_files, tmp_path, **SHADOW) as (ha, (app, c, aport, bport)):
+            topic, state = f"{BASE}/vacuum/clean_segments", f"{BASE}/vacuum/state"
+            await ha.until(lambda: IMAGE in ha.retained and any(topic in [t for t, _ in s.topics] for s in ha.subs))
+            assert by_entity(ha)[f"vacuum.{P}_shadow"]["clean_segments_command_topic"] == topic
+            await ha.until(lambda: f"{BASE}/vacuum/attributes" in ha.retained)
+            assert state not in ha.retained  # 2.1 unknown: no state yet, and the attributes still go out
+            await push(c, ((2, 1), 13), ((2, 2), 0), ((4, 4), 2))
+            await ha.until(lambda: "segments" in json.loads(ha.retained.get(state, b"{}")))
+            rooms = mapimg.build(make_frame()).rooms  # saved map 3
+            assert json.loads(ha.retained[state]) == {"state": "docked", "fan_speed": "strong", "segments": {
+                f"3_{A_ID}": rooms[str(A_ID)]["name"], f"3_{B_ID}": rooms[str(B_ID)]["name"]}}
+            ha.send(topic, json.dumps([f"4_{A_ID}"]).encode())  # a room of another saved map
+            await c.nothing(0.3)
+            ha.send(topic, json.dumps([f"3_{B_ID}", f"3_{A_ID}"]).encode())
+            cmd = await ctrl(c)
+            assert (cmd["params"]["siid"], cmd["params"]["aiid"]) == (4, 1)
+            assert [s[0] for s in json.loads(cmd["params"]["in"][1]["value"])["selects"]] == [B_ID, A_ID]
+    run(go())
+
+
+def test_segments_follow_a_new_saved_map(tls_files, tmp_path):
+    save(tmp_path)
+
+    async def go():
+        async with ha_ctx(tls_files, tmp_path, **SHADOW) as (ha, (app, c, aport, bport)):
+            topic, state = f"{BASE}/vacuum/clean_segments", f"{BASE}/vacuum/state"
+            await push(c, ((2, 1), 13), ((2, 2), 0))
+
+            def segments():
+                return json.loads(ha.retained.get(state, b"{}")).get("segments", {})
+            await ha.until(lambda: f"3_{A_ID}" in segments())
+            ha.send(topic, b'["9_9"]')  # refused; the command side has now read map 3's segments
+            await c.nothing(0.3)
+            save(tmp_path, make_frame(map_id=4, tail={"seg_inf": {str(B_ID): {"type": 7, "index": 0}}}))
+            await ha.until(lambda: f"4_{A_ID}" in segments())
+            assert segments()[f"4_{B_ID}"] == "Balcony" and not any(k.startswith("3_") for k in segments())
+            ha.send(topic, json.dumps([f"3_{A_ID}"]).encode())  # mapped on the old map: left out, so refused
+            await c.nothing(0.3)
+            ha.send(topic, json.dumps([f"4_{B_ID}"]).encode())
+            cmd = await ctrl(c)
+            assert [s[0] for s in json.loads(cmd["params"]["in"][1]["value"])["selects"]] == [B_ID]
+    run(go())
+
+
+def test_no_segments_without_a_saved_map(tls_files, tmp_path):
+    async def go():
+        async with ha_ctx(tls_files, tmp_path, **SHADOW) as (ha, (app, c, aport, bport)):
+            await push(c, ((2, 1), 13), ((2, 2), 0))
+            await ha.until(lambda: f"{BASE}/vacuum/state" in ha.retained)
+            assert "segments" not in json.loads(ha.retained[f"{BASE}/vacuum/state"])
+            ha.send(f"{BASE}/vacuum/clean_segments", b'["3_4"]')
+            await c.nothing(0.3)
+    run(go())
+
+
 def test_map_request_through_the_shared_limiter(tls_files, tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "MAP_SILENCE", 0.1)  # silence re-asks fast; the 3 s limit must still hold
 

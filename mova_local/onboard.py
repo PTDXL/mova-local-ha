@@ -84,6 +84,8 @@ from . import camera, guard, preflight
 from .config import Config
 from .entities import task_open
 from .extras import DOCKED
+from .broker import RobotOffline
+from .robot import RobotError
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +108,8 @@ STATE, TASK_STATUS = (2, 1), (4, 7)
 IDLE_READ = (STATE, TASK_STATUS, (4, 17), (4, 1))  # what entities.task_open reads
 PUSH_WAIT = 4.0  # vendor_lic never answers (PROTOCOL §4.3): after this the push counts as sent
 PUSH_PERIOD = 30.0  # one licence push per 30 s
+VENDOR_READ = (10001, 11)  # {"vendor", "initStatus"}: the licence the robot's video service runs with
+SWITCH_WAIT, SWITCH_POLL = 10.0, 1.0  # the switch takes effect within 3-6 s (VIDEO.md §5.2)
 READ_PERIOD = 10.0
 DOWNLOAD_TTL = 600.0
 VENDORS = ("ali", "tx")  # shown by name; any other vendor shows as "other"
@@ -203,6 +207,14 @@ def _vendor(licence):
     return licence.get("vendor") if licence.get("vendor") in VENDORS else "other"
 
 
+def robot_vendor(value):
+    """The vendor in a 10001.11 value (a JSON string or object), shown as in VENDORS or "other"; None when there
+    is none ("" or 0: no video client has reported in yet)."""
+    obj = guard._object(value) if isinstance(value, str) and value else value
+    v = obj.get("vendor") if isinstance(obj, dict) else None
+    return (v if v in VENDORS else "other") if isinstance(v, str) and v else None
+
+
 def _ipv4(value):
     try:
         return value == "" or (isinstance(value, str) and str(ipaddress.IPv4Address(value)) == value)
@@ -284,6 +296,10 @@ class Onboard:
                 "setup" if all(setup.get(k) for k in group) else "unset"
         backup = self._backup_obj()
         download = self._download is not None and self._download[1] > self._clock()
+        active = setup.get("licence_active")
+        seen = (robot_vendor(ctx.value(*VENDOR_READ)) if ctx is not None else None) \
+            or setup.get("licence_robot_vendor")
+        expected = "tx" if active == "generated" else (backup and _vendor(backup)) if active == "backup" else None
         return _ok(
             settings={"advertise_host": eff.advertise_host, "device_ip": eff.device_ip, "dns": eff.dns,
                       "camera_pin_set": bool(eff.camera_pin),
@@ -292,7 +308,8 @@ class Onboard:
             licence={"backup": backup is not None, "backup_fields": list(backup) if backup else [],
                      "backup_vendor": backup and _vendor(backup),
                      "generated": all(setup.get(k) for k in TX), "tx_product_key": eff.tx_product_key,
-                     "from_options": any(self._options_licence()), "active": setup.get("licence_active"),
+                     "from_options": any(self._options_licence()), "active": active,
+                     "robot_vendor": seen, "taken": None if not (seen and expected) else seen == expected,
                      "download_pending": download},
             camera=self._camera_status(setup))
 
@@ -672,6 +689,29 @@ class Onboard:
             if type(code) is int and code != 0:
                 log.info("licence push (%s) answered code %d", kind, code)
                 return _no(502, "the robot refused the licence", code=code)
-            self._write_setup({"licence_active": kind})
-        log.info("licence pushed (%s), reply: %s", kind, replied)
-        return _ok(sent=True, reply=replied)
+            expected = _vendor(licence)
+            seen = await self._read_vendor(ctx, expected)
+            self._write_setup({"licence_active": kind, "licence_robot_vendor": seen})
+        taken = None if seen is None else seen == expected
+        log.info("licence pushed (%s), reply: %s, the robot reports vendor %s", kind, replied, seen or "unknown")
+        if taken is False:
+            log.warning("the robot did not take the %s licence: it still runs vendor %s", kind, seen)
+        return _ok(sent=True, reply=replied, robot_vendor=seen, taken=taken)
+
+    async def _read_vendor(self, ctx, expected):
+        """10001.11 read once a second until it shows expected or SWITCH_WAIT ends; the last vendor read, or None."""
+        loop = asyncio.get_running_loop()
+        deadline, seen = loop.time() + SWITCH_WAIT, None
+        while (left := deadline - loop.time()) > 0:
+            try:
+                items = await asyncio.wait_for(ctx.call("get_properties", [
+                    {"siid": VENDOR_READ[0], "piid": VENDOR_READ[1]}]), left)
+            except (TimeoutError, RobotOffline, RobotError):
+                items = None
+            for i in items or ():
+                if isinstance(i, dict) and i.get("code") == 0 and (v := robot_vendor(i.get("value"))):
+                    seen = v
+            if seen == expected:
+                break
+            await asyncio.sleep(min(SWITCH_POLL, max(0.0, deadline - loop.time())))
+        return seen

@@ -1,5 +1,6 @@
 """A fake robot for the xnet tests and the interop harness: answers the handshake through an agent and serves
-`ipc.flv` (a given FLV) and `voice` (collects the audio) over our own xntp. Synthetic data only."""
+`ipc.flv` (a given FLV, then `endless` again and again) and `voice` (collects the audio) over our own xntp.
+Synthetic data only."""
 import asyncio
 import random
 
@@ -10,7 +11,8 @@ OK_HEAD = b"HTTP/1.1 200 OK\r\nServer: fake\r\nTransfer-Encoding: chunked\r\n\r\
 
 
 class Device(asyncio.DatagramProtocol):
-    def __init__(self, agent, pk, dn, flv=b"", piece=4096, drop=0.0, seed=1, endless=False):
+    def __init__(self, agent, pk, dn, flv=b"", piece=4096, drop=0.0, seed=1, endless=False, first_delay=0.0):
+        self.first_delay = first_delay  # s between the 200 answer and the first video bytes
         self.agent, self.pk, self.dn, self.flv, self.piece, self.endless = agent, pk, dn, flv, piece, endless
         self.drop, self.rand = drop, random.Random(seed)  # drop: share of our data datagrams lost on the way out
         self.client = None  # the client's outer address once it punched through
@@ -95,12 +97,14 @@ class Device(asyncio.DatagramProtocol):
                 self.closes.append(sid)
 
     async def _stream(self, sid):
+        await asyncio.sleep(self.first_delay)
         for i in range(0, len(self.flv), self.piece):
             part = self.flv[i:i + self.piece]
             self.tx.write(wire.frame(sid, wire.BODY, b"%x\r\n" % len(part) + part + b"\r\n"))
             await asyncio.sleep(0.002)
         while self.endless and not self.closed.done():  # a live stream: only the client ends it
-            self.tx.write(wire.frame(sid, wire.BODY, b"%x\r\n" % self.piece + bytes(self.piece) + b"\r\n"))
+            part = self.endless if isinstance(self.endless, bytes) else bytes(self.piece)
+            self.tx.write(wire.frame(sid, wire.BODY, b"%x\r\n" % len(part) + part + b"\r\n"))
             await asyncio.sleep(0.02)
         for _ in range(500):  # the end chunk goes alone, once everything before it is acknowledged
             if self.tx.idle():

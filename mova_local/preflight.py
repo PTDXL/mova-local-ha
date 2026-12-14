@@ -26,7 +26,8 @@ Inputs are injected; this module imports nothing else from mova_local. What W pa
 Checks and outcome codes:
     python_psk          ok | python_too_old | no_psk_api | self_test_failed | self_test_not_run
     port:<n>/<proto>    ok | in_use | permission_denied | address_not_local | bind_error
-    advertise_host      ok | unset | invalid | loopback | not_local | bind_error
+    advertise_host      ok | unset | invalid | loopback | not_local | bind_error | bind_not_local | bind_differs
+                        | hub_needs_local
     dns:<name>          ok | timeout | nxdomain | wrong_answer | server_error | bad_reply | unreachable | invalid_name
     dns                 no_resolver   (one result instead of the per-name ones)
     certificate         ok | not_set | not_found | unreadable | cert_invalid | key_invalid | key_encrypted
@@ -229,16 +230,22 @@ async def check_advertise_host(host, bind_host="", hub=False):
         local = is_local(host)
     except OSError as e:
         return fail("bind_error", f"{host} could not be tested", errno=errno.errorcode.get(e.errno, str(e.errno)))
-    if not local and bind_host:  # a port forward or a bridge container: the robot reaches us through it
+    # not local: a port forward or a bridge container, the robot reaches us through it
+    if bind_host and (not local or bind_host not in ("0.0.0.0", host)):
         try:
             bind_ok = bind_host == "0.0.0.0" or is_local(bind_host)
         except OSError:
             bind_ok = False
         if not bind_ok:
             return fail("bind_not_local", f"bind_host {bind_host} is not an address of this machine")
-        if hub:
+        if local:
+            return fail("bind_differs", f"advertise_host {host} and bind_host {bind_host} are different addresses of "
+                                        f"this machine: the robot is told {host}, but uploads, DNS and real-time video "
+                                        f"listen on {bind_host}. Leave bind_host empty, or set advertise_host to "
+                                        f"{bind_host} if the robot can reach it")
+        if hub and bind_host == "0.0.0.0":
             return fail("hub_needs_local", f"{host} is not an address of this machine, and the built-in hub's STUN "
-                                           "port binds advertise_host: real-time video needs it local")
+                                           "port needs one address to bind: set bind_host to this machine's address")
         return Result("advertise_host", True, "ok",
                       f"{host} is not an address of this machine; listening on {bind_host}", {})
     if not local:

@@ -9,7 +9,8 @@ Listeners (C3), host network. `host` given (tests) binds every listener there in
     robot MQTT 19974 all | uploads 19980 advertise_host | API 13267 advertise_host, only with integration_api
     web 8099 loopback + the Supervisor network address when this host has it [inferred, Q6]
     hub 8883 all, STUN advertise_host, hub HTTP 127.0.0.1:18080 (hub.start_embedded) | DNS 53/udp advertise_host
-    bind_host, when set, replaces advertise_host as the bind address of uploads, API and DNS (not STUN)
+    bind_host, when set, replaces advertise_host as the bind address of uploads, API and DNS, and when it is one
+    address (not 0.0.0.0) of STUN and the gateway too (hub_bind_ip)
 
 Setup routes (peer class "ingress", provider SetupRoutes):
     GET  /api/setup/preflight   {"ok": true, "checks": [Result.as_dict(), ...]} of the last preflight.run_all, run again on request at most
@@ -62,7 +63,6 @@ HUB_RT_URL = f"http://127.0.0.1:{_HUB_DEFAULTS['flv_port']}/live.flv"  # H1: rt_
 # DNS names of the video stack (VIDEO §5.3)
 STUN_NAMES = ("stun.iotcloud.tencentiotcloud.com", "stun.iotcloud.tencentdevices.com", "iot-stun.tencentiotcloud.com")
 GATEWAY_NAME = "ap-singapore.gateway.iotvideo.tencentcs.com"
-GATEWAY_PORT = hub.gateway.PORT
 
 
 def binds(cfg, host):
@@ -92,6 +92,11 @@ def dns_overrides(cfg):
     return {f"{cfg.region}.{cfg.api_domain}": cfg.integration_host}
 
 
+def hub_bind_ip(cfg):
+    """bind_host for STUN and the gateway when it names one address: they need one, as our client's agent."""
+    return "" if cfg.bind_host in ("", "0.0.0.0") else cfg.bind_host
+
+
 def port_list(cfg, setup_mode):
     """(port, proto, bind host) of the listeners this start will open (D5 ports check); port 0 = any, left out."""
     adv = cfg.advertise_host
@@ -102,9 +107,11 @@ def port_list(cfg, setup_mode):
         if cfg.integration_api:
             out.append((cfg.api_port, "tcp", local))
         if cfg.hub:
-            out += [(HUB_PORTS[0][0], "tcp", ""), (HUB_PORTS[1][0], "udp", adv), (HUB_PORTS[2][0], "tcp", "127.0.0.1")]
+            agent = hub_bind_ip(cfg) or adv
+            out += [(HUB_PORTS[0][0], "tcp", ""), (HUB_PORTS[1][0], "udp", agent),
+                    (HUB_PORTS[2][0], "tcp", "127.0.0.1")]
             if cfg.hub_gateway != "off":
-                out.append((GATEWAY_PORT, "tcp", adv))
+                out.append((cfg.hub_gateway_port, "tcp", agent))
     if cfg.dns == "on":
         out.append((53, "udp", local))
     return [p for p in out if p[0]]
@@ -277,7 +284,10 @@ class HubCheck:
 
     @property
     def xp2p_age(self):
-        return self.app.hub.broker.age() if self.app.hub.broker is not None else None
+        hub = self.app.hub
+        if hub.cfg.xp2p_from_stun:  # Dreame: never reported; built from the robot's STUN address (#13, #20)
+            return 0.0 if hub.stun is not None and hub.stun.robot_addr is not None else None
+        return hub.broker.age() if hub.broker is not None else None
 
     async def pull_frame(self):
         return await self.app.camera.pull_frame()
@@ -349,7 +359,7 @@ async def run_preflight(app):
         advertise_host=cfg.advertise_host, broker_port=cfg.broker_port, vendor_port=cfg.vendor_broker_port,
         entity_id_check=cfg.entity_id_check, ports=[p for p in app.ports if (p[0], p[1]) not in app.held],
         bind_host=cfg.bind_host, dns_names=dns_names(cfg), dns_overrides=dns_overrides(cfg), cert_file=cfg.tls_cert_file,
-        key_file=cfg.tls_key_file,
+        key_file=cfg.tls_key_file, resolver=cfg.dns_check_resolver or None,
         broker_stats=None if app.setup_mode else BrokerStats(app), mqtt_probe=mqtt_probe(cfg),
         entity_owner=entity_owners(app), hub=HubCheck(app) if app.hub is not None else None)
     busy = app.camera.viewers > 0
@@ -434,7 +444,9 @@ async def start_hub(cfg, bind, state=""):
         secret = b""  # start_embedded then fails by name ("secret"), never by value
     hcfg = hub.HubConfig(product_key=cfg.tx_product_key, device_name=cfg.tx_device_name, device_secret_file="",
                          stun_ips=[cfg.advertise_host], device_ip=cfg.device_ip, passthrough=cfg.hub_passthrough,
-                         log_level=cfg.log_level, gateway=cfg.hub_gateway, gateway_state=state)
+                         log_level=cfg.log_level, xp2p_from_stun=cfg.vendor == "dreame",
+                         gateway=cfg.hub_gateway, gateway_port=cfg.hub_gateway_port, gateway_state=state,
+                         bind_ip=hub_bind_ip(cfg))
     return await hub.start_embedded(hcfg, secret, mqtt_host=bind)
 
 
@@ -573,6 +585,13 @@ async def start(cfg, root, host=None):
     if not cfg.advertise_host:
         cfg = dataclasses.replace(cfg, advertise_host=await find_advertise_host())
         log.info("advertise_host not set: using %s (confirm it on the setup page)", cfg.advertise_host or "none")
+    if host is None:  # also in the log: a failed bind below ends the start before the setup page is up
+        check = await preflight.check_advertise_host(cfg.advertise_host, cfg.bind_host, cfg.hub)
+        if not check.ok:
+            log.error("%s", check.message)
+    if cfg.hub and cfg.hub_gateway != "off" and cfg.hub_gateway_port != 80:
+        log.warning("hub_gateway_port is %d, but the robot always calls port 80: the router must forward port 80 to it",
+                    cfg.hub_gateway_port)
     if not cfg.mqtt_host:
         cfg = await asyncio.to_thread(mqtt_from_supervisor, cfg, await supervisor_get("/services/mqtt"))
     if cfg.hub and not cfg.rt_url:
@@ -597,6 +616,8 @@ async def start(cfg, root, host=None):
     robot.firmware, robot.remember_firmware = store.last_firmware() or cfg.robot_firmware or None, store.remember_firmware
     store.firmware = lambda: robot.firmware  # R22: pwd_proven holds for this firmware only
     app.camera = camera = Camera(robot, store, cfg.camera_pin, cfg.rt_url)  # checks rt_url before anything listens
+    if cfg.vendor == "dreame" and cfg.tx_product_key and cfg.tx_device_name:
+        camera.tx_channel = f"{cfg.tx_product_key}/{cfg.tx_device_name}"
     app.forward = forward = Forward(broker, store, cfg.device_uid, cfg.device_model, cfg.region)
     robot.on_properties(forward.push_properties)
     robot.on_event(store.append_event)  # the one place events are persisted (HA-INTEGRATION §6)
@@ -662,7 +683,7 @@ async def start(cfg, root, host=None):
             app.hub_state = os.path.join(root, "hub_gateway_on")  # VIDEO §5.8: the robot holds our gateway setting
             app.hub = await start_hub(cfg, where["hub_mqtt"], app.hub_state)
             if app.hub.status.state == "running":
-                app.held |= set(HUB_PORTS) | ({(GATEWAY_PORT, "tcp")} if app.hub.gw is not None else set())
+                app.held |= set(HUB_PORTS) | ({(cfg.hub_gateway_port, "tcp")} if app.hub.gw is not None else set())
     if cfg.dns == "on":
         app.dns, app.dns_error = await start_dns(cfg, [] if setup_mode else dns_names(cfg), where["dns"])
         if app.dns is not None:

@@ -189,6 +189,7 @@ def test_vacuum_button_switch_configs(tls_files, tmp_path):
             assert (v["state_topic"], v["command_topic"], v["set_fan_speed_topic"], v["send_command_topic"]) == (
                 f"{BASE}/vacuum/state", f"{BASE}/vacuum/command", f"{BASE}/vacuum/set_fan_speed",
                 f"{BASE}/vacuum/send_command")
+            assert v["clean_segments_command_topic"] == f"{BASE}/vacuum/clean_segments"  # §2.3 vacuum.clean_area
             assert v["fan_speed_list"] == ["silent", "standard", "strong", "turbo"]
             assert set(v["supported_features"]) == {"start", "pause", "stop", "return_home", "locate", "status",
                                                     "fan_speed", "send_command"}

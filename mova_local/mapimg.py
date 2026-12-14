@@ -355,6 +355,14 @@ def vacuum_attributes(saved, live, on_dock, task_open):
             "current_segment": current_room(saved, vacuum_position(saved, live, on_dock))}
 
 
+def ha_segments(saved):
+    """§2.3 HA segments: {"<map id>_<room id>": room}. The map id keeps a room mapped on one saved map from standing
+    in for the same room id on another. The integration uses "<map index>_<segment id>" instead
+    [Tasshack: vacuum.py `_get_segments`]: its index is the map's place in the sorted map list, so deleting an
+    earlier map shifts it [Tasshack: dreame/map.py `_refresh_map_list`]."""
+    return {f"{saved.map_id}_{r['room_id']}": r for r in saved.rooms.values()}
+
+
 def current_room_sensor(saved, live, on_dock):
     """(state, attributes) of sensor.<P>_current_room, or (None, None) when no room is known."""
     rid = current_room(saved, vacuum_position(saved, live, on_dock))

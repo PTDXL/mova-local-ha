@@ -29,14 +29,14 @@ def stun_request():
     return struct.pack(">HH", STUN_REQ, 0) + STUN_ID + secrets.token_bytes(12)
 
 
-def stun_mapped(reply):
-    """MAPPED-ADDRESS of a binding response, or None."""
+def stun_mapped(reply, kind=1):
+    """MAPPED-ADDRESS (kind 1) or SOURCE-ADDRESS (kind 4) of a binding response, or None."""
     if len(reply) < 20 or reply[:2] != b"\x01\x01":
         return None
     p = 20
     while p + 4 <= len(reply):
         t, n = struct.unpack(">HH", reply[p:p + 4])
-        if t == 1 and n >= 8:
+        if t == kind and n >= 8:
             return _addr(reply[p + 6:p + 12])
         p += 4 + n
     return None

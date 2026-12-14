@@ -366,6 +366,25 @@ def test_select_read(suffix, values, key, raw):
     assert e.select(cache(values), suffix) == (key, raw)
 
 
+V50 = "mova.vacuum.r2582a"
+
+
+@pytest.mark.parametrize("values, key", [
+    ({(4, 50): smart(CleanRoute=2), (4, 23): 2}, "intensive"),  # #29: read back as itself, also while sweeping
+    ({(4, 50): smart(CleanRoute=3), (4, 23): 0}, "deep"),
+    ({(4, 50): smart(CleanRoute=4)}, "quick"),
+    ({(4, 50): smart(CleanRoute=1)}, "standard"),
+    ({(4, 50): smart(CleanRoute=9)}, None),
+])
+def test_four_routes_on_the_v50(values, key):
+    assert e.select(cache(values), "cleaning_route", V50)[0] == key
+    assert list(e.select_options("cleaning_route", V50)) == ["quick", "standard", "intensive", "deep"]
+    assert list(e.select_options("cleaning_route", "dreame.vacuum.r2416")) == ["quick", "standard"]
+    assert list(e.select_options("cleaning_route")) == ["quick", "standard"]
+    assert e.select_write(cache(values), "cleaning_route", "deep", V50) == ((4, 50), '{"k":"CleanRoute","v":3}')
+    assert e.select_write(cache(values), "cleaning_route", "deep") is None
+
+
 GENIUS = {(4, 50): smart(SmartHost=1, CleanRoute=1)}
 PLAIN = {(4, 50): smart(SmartHost=0, CleanRoute=1), (4, 23): 0, (4, 26): 0, (4, 7): 0, (28, 46): 0}  # sweeping and mopping, no task
 

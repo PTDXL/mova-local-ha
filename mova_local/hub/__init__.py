@@ -10,8 +10,8 @@ Embedded API (for the add-on's __main__ and web layer):
     hub = await start_embedded(cfg, secret, *, mqtt_host=None)
         cfg: HubConfig (build it from the add-on options; `device_secret_file` may be "" when the secret is
              passed directly). secret: the PSK bytes, decode_secret(<base64 option>).
-        mqtt_host: bind address of 8883; None = all interfaces (C3). STUN binds cfg.stun_ips, the HTTP
-             server cfg.http_host (default 127.0.0.1) on cfg.flv_port (default 18080).
+        mqtt_host: bind address of 8883; None = all interfaces (C3). STUN binds cfg.stun_ips, or cfg.bind_ip
+             when set, the HTTP server cfg.http_host (default 127.0.0.1) on cfg.flv_port (default 18080).
         Never raises for a hub problem. It checks cfg and secret with load()'s rules (an invalid option fails
         by name, never by value), then runs the PSK self-test (C2: a loopback client with the right key and
         PSK-AES128-CBC-SHA on TLS 1.2 connects, a wrong key is refused, the identity hint arrives); on either
@@ -71,9 +71,13 @@ class HubConfig:
     passthrough: str = ""  # host:port for other 8883 peers (C4); "" = they are closed
     psk_hint: str = "tx"  # [inferred] the identity hint of the working setup; "" = none (Q3)
     log_level: str = "info"
+    xp2p_from_stun: bool = False  # Dreame: the robot never publishes xp2p info
     gateway: str = "off"  # VIDEO §5.8: "on" = answer the SDK's gateway calls here, "reset" = undo that, "off"
     gateway_port: int = GATEWAY_PORT  # 0 only in tests
     gateway_state: str = ""  # file kept while the robot holds our "on" setting; "" = not tracked
+    # behind a port forward: STUN and the gateway bind here, our client uses it as its agent, and the robot is
+    # told stun_ips[0]; "" = stun_ips are this host's own addresses
+    bind_ip: str = ""
 
 
 def _ipv4(v):
@@ -109,12 +113,19 @@ CHECKS = {
     "passthrough": lambda v: v == "" or _passthrough(v),
     "psk_hint": lambda v: isinstance(v, str) and len(v) <= 128 and v.isascii() and v.isprintable(),
     "log_level": lambda v: v in ("debug", "info", "warning", "error"),
+    "xp2p_from_stun": lambda v: type(v) is bool,
     "gateway": lambda v: v in gateway.MODES,
     "gateway_state": lambda v: isinstance(v, str),
+    "bind_ip": lambda v: v == "" or _ipv4(v),
     # 0 = any free port: tests and start_embedded only; load() refuses it
     **{name: (lambda v: type(v) is int and 0 <= v <= 65535) for name in ("mqtt_port", "stun_port", "flv_port",
                                                                                "gateway_port")},
 }
+
+
+def agent_ip(cfg):
+    """The local address of the STUN agent and the gateway."""
+    return cfg.bind_ip or cfg.stun_ips[0]
 
 
 def invalid(values, skip=()):
@@ -236,9 +247,9 @@ async def _start_gateway(hub, cfg, secret):
         # signature check (Tencent issues canonical ones); pass the option's text through if that ever happens
         gw = gateway.Gateway(hub.broker, cfg.stun_ips[0], base64.b64encode(secret).decode(), cfg.device_ip, params)
         try:
-            hub.gw = await gateway.serve(cfg.stun_ips[0], cfg.gateway_port, gw)
+            hub.gw = await gateway.serve(agent_ip(cfg), cfg.gateway_port, gw)
         except OSError as e:
-            log.error("gateway port %s:%s could not open (%s)", cfg.stun_ips[0], cfg.gateway_port,
+            log.error("gateway port %s:%s could not open (%s)", agent_ip(cfg), cfg.gateway_port,
                       e.strerror or type(e).__name__)
             if mode == "on":
                 return f"; gateway off: port {cfg.gateway_port} could not open"
@@ -270,11 +281,15 @@ async def start_embedded(cfg, secret, *, mqtt_host=None):
         hub.router = Router(ctx, hub.broker, cfg.device_ip, cfg.passthrough)
         hub.mqtt = await asyncio.start_server(hub.router.handle, mqtt_host, cfg.mqtt_port)
         what = f"STUN port {cfg.stun_port}"
-        hub.stun, _ = await stun.start(cfg.stun_ips, cfg.stun_port, cfg.device_ip or None, hub._lost, hub.udp)
+        hub.stun, _ = await stun.start([cfg.bind_ip] if cfg.bind_ip else cfg.stun_ips, cfg.stun_port,
+                                       cfg.device_ip or None, hub._lost, hub.udp,
+                                       advertised=cfg.stun_ips[0] if cfg.bind_ip else None)
         what = f"hub HTTP port {cfg.http_host}:{cfg.flv_port}"
         agent_port = hub.udp[0].get_extra_info("sockname")[1]
-        hub.flv = await httpd.serve(cfg.http_host, cfg.flv_port,
-                                    Flv(cfg, hub.broker, agent_port, Talk(cfg, hub.broker, agent_port)).handle)
+        flv = Flv(cfg, hub.broker, agent_port, Talk(cfg, hub.broker, agent_port))
+        if cfg.xp2p_from_stun:
+            flv.stun = hub.stun
+        hub.flv = await httpd.serve(cfg.http_host, cfg.flv_port, flv.handle)
     except OSError as e:
         await hub._close("failed", f"real-time video off: the {what} could not open ({e.strerror or type(e).__name__})")
         return hub

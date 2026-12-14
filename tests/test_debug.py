@@ -210,8 +210,9 @@ def test_web_module_cannot_publish_by_itself():
     assert "Context(" not in src and "robot.call(" not in src and ".call(" not in src
     # /debug/mapprobe gets a file path getter only and hands the path to the read-only probe
     assert src.count("saved_map_file()") == 1 and src.count("mapprobe.probe") == 1
-    # the camera gets only the HTTP method and the name under /api/live/, never params for the robot
-    assert src.count("camera.") == 1 and "camera.handle(req.method, path[len(LIVE):])" in src
+    # the camera gets only the HTTP method, the name under /api/live/ and the client watch (Request.gone), never
+    # params for the robot
+    assert src.count("camera.") == 1 and "camera.handle(req.method, path[len(LIVE):], req.gone)" in src
     # extras get only the name under /api/extras/ and the gated JSON object (EXTRAS §2.1)
     assert src.count("extras.") == 1 and "extras.handle(path[len(EXTRAS):], body)" in src
     # say gets only the gated JSON object of /api/say, /api/assistant, /api/talk and /api/listen (EXTRAS §6.4, §6.5, §6.8)

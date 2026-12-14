@@ -282,3 +282,145 @@ def test_mapprobe_keeps_its_peers(tmp_path, peer, status):
 
 
 from types import SimpleNamespace  # noqa: E402
+
+
+# --- a live stream ends when its client leaves, even while the source sends nothing; other streams do not ---
+async def _serve_stream(handler):
+    server = await httpd.serve("127.0.0.1", 0, handler)
+    return server, server.sockets[0].getsockname()[1]
+
+
+def test_quiet_live_stream_closes_when_the_client_leaves():
+    async def main():
+        closed = asyncio.Event()
+
+        async def read():
+            await asyncio.sleep(3600)  # a source that went quiet (live video after "monitor end")
+            return b""
+
+        async def close():
+            closed.set()
+
+        async def handler(req):
+            return 200, httpd.Stream(read, close, b"first", live=True), {"Content-Type": "video/x-flv"}
+
+        server, port = await _serve_stream(handler)
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"GET /live.flv HTTP/1.1\r\nHost: x\r\n\r\n")
+            await w.drain()
+            await r.readuntil(b"first")
+            w.close()
+            await asyncio.wait_for(closed.wait(), 2)  # before: only at the source's own timeout
+        finally:
+            await httpd.stop(server)
+    run(main())
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_stream_still_delivers_every_piece_to_a_client_that_stays(live):
+    async def main():
+        pieces = [b"b", b"c", b""]
+
+        async def read():
+            await asyncio.sleep(0.01)
+            return pieces.pop(0)
+
+        async def close():
+            pass
+
+        async def handler(req):
+            return 200, httpd.Stream(read, close, b"a", live=live), {"Content-Type": "video/x-flv"}
+
+        server, port = await _serve_stream(handler)
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"GET /live.flv HTTP/1.1\r\nHost: x\r\n\r\n")
+            await w.drain()
+            data = await r.read()
+            assert data.endswith(b"\r\n\r\nabc")
+            w.close()
+        finally:
+            await httpd.stop(server)
+    run(main())
+
+
+def test_a_download_still_reaches_a_client_that_half_closes():
+    """A download (the robot fetching a voice pack or a map from uploads.py) is not live: a client that shuts its
+    write side after the GET still gets the whole body."""
+    async def main():
+        body = bytes(range(256)) * 64
+        pieces = [body[i:i + 1000] for i in range(0, len(body), 1000)] + [b""]
+
+        async def read():
+            await asyncio.sleep(0.01)
+            return pieces.pop(0)
+
+        async def close():
+            pass
+
+        async def handler(req):
+            return 200, httpd.Stream(read, close), {"Content-Type": "application/octet-stream"}
+
+        server, port = await _serve_stream(handler)
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"GET /file HTTP/1.1\r\nHost: x\r\n\r\n")
+            await w.drain()
+            w.write_eof()
+            data = await asyncio.wait_for(r.read(), 5)
+            assert data.split(b"\r\n\r\n", 1)[1] == body
+            w.close()
+        finally:
+            await httpd.stop(server)
+    run(main())
+
+
+# --- a handler whose answer takes long can see its client leave (Request.gone) ---
+def test_a_slow_answer_sees_its_client_leave():
+    async def main():
+        saw = asyncio.Event()
+
+        async def handler(req):
+            await asyncio.wait_for(req.gone(), 5)  # a long start (live video) that its client gives up
+            saw.set()
+            return 502, {"error": "client gone"}, {}
+
+        server, port = await _serve_stream(handler)
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"GET /api/live/rt.flv HTTP/1.1\r\nHost: x\r\n\r\n")
+            await w.drain()
+            await asyncio.sleep(0.1)
+            w.close()
+            await asyncio.wait_for(saw.wait(), 2)
+        finally:
+            await httpd.stop(server)
+    run(main())
+
+
+def test_watching_the_client_leaves_the_next_request_intact():
+    """The watch is dropped once the answer is sent: it must not eat the start of the next request."""
+    async def main():
+        seen = []
+
+        async def handler(req):
+            req.gone()
+            seen.append(req.path)
+            return 200, {"n": len(seen)}, {}
+
+        server, port = await _serve_stream(handler)
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            for path in (b"/a", b"/b"):
+                w.write(b"GET " + path + b" HTTP/1.1\r\nHost: x\r\n\r\n")
+                await w.drain()
+                head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 2)
+                n = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+                await r.readexactly(n)
+            assert seen == ["/a", "/b"]
+            w.close()
+        finally:
+            await httpd.stop(server)
+    run(main())
+

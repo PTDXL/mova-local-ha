@@ -31,10 +31,11 @@ class BadRequest(Exception):
 
 class Stream:
     """A streamed response body. close() runs exactly once when the response ends, even if no piece was read
-    (an async generator's finally would not run then)."""
+    (an async generator's finally would not run then). live: a live source, which can go quiet; the response then
+    ends as soon as its client leaves (_stream)."""
 
-    def __init__(self, read, close, first=b""):
-        self._read, self._close, self._first = read, close, first
+    def __init__(self, read, close, first=b"", live=False):
+        self._read, self._close, self._first, self.live = read, close, first, live
 
     def __aiter__(self):
         return self
@@ -67,6 +68,17 @@ class Request:
             raise BadRequest("bad Content-Length")
         self._continue = headers.get("expect", "").lower() == "100-continue"
         self.body_done = not self._chunked and self._left == 0
+        self._gone = None
+
+    def gone(self):
+        """A future done once the client ends its side of the connection, for a request without a body whose answer
+        can take long (a live video start). Such a client sends nothing more, so any end of the read side (EOF,
+        reset, or stray bytes) means it is done. httpd drops it once the answer is sent; a live stream reuses it."""
+        if self._gone is None:
+            if not self.body_done:
+                raise RuntimeError("gone() is for requests without a body")
+            self._gone = asyncio.ensure_future(self._reader.read(1))
+        return self._gone
 
     async def chunks(self, limit):
         """Yield the body in pieces of at most CHUNK bytes. Raises BadRequest past limit bytes."""
@@ -151,14 +163,42 @@ def response(status, body, headers=None, keep_alive=True):
     return _head(status, headers, keep_alive, len(raw)) + raw
 
 
-async def _stream(writer, status, body, headers, head_only):
+async def _stream(writer, status, body, headers, head_only, reader, gone=None):
     async with contextlib.aclosing(body):
         writer.write(_head(status, headers, False))  # inferred: no length known, so the close ends the body
         await writer.drain()
-        if not head_only:
+        if head_only:
+            return
+        if not body.live:
             async for piece in body:
                 writer.write(piece)
                 await writer.drain()
+            return
+        # A live stream ends as soon as its client leaves. Waiting for the next write to fail is not enough: when the
+        # source has gone quiet (live video after "monitor end"), no write comes, and the body's close (which stops
+        # the robot connection) would wait for the source's own timeout. A live viewer sends nothing after its GET,
+        # so any end of the read side (EOF, reset, or stray bytes) means it is done. Not for other streams: a client
+        # that half-closes after its request still expects the whole body.
+        if gone is None:  # else the handler already watches it (Request.gone)
+            gone = asyncio.ensure_future(reader.read(1))
+        pieces = aiter(body)
+        try:
+            while True:
+                nxt = asyncio.ensure_future(anext(pieces))
+                await asyncio.wait({nxt, gone}, return_when=asyncio.FIRST_COMPLETED)
+                if not nxt.done():
+                    nxt.cancel()
+                    await asyncio.gather(nxt, return_exceptions=True)
+                    return
+                try:
+                    piece = nxt.result()
+                except StopAsyncIteration:
+                    return
+                writer.write(piece)
+                await writer.drain()
+        finally:
+            gone.cancel()
+            await asyncio.gather(gone, return_exceptions=True)
 
 
 def _parse_head(head):
@@ -179,7 +219,7 @@ async def _handle(reader, writer, handler):
     timeout = READ_TIMEOUT
     try:
         while True:
-            keep, head = True, b""
+            keep, head, req = True, b"", None
             try:
                 try:
                     head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
@@ -200,9 +240,17 @@ async def _handle(reader, writer, handler):
                 keep = keep and req.body_done  # an unread body would be parsed as the next request
             except (asyncio.LimitOverrunError, ValueError, BadRequest):
                 status, body, headers, keep = 400, {"error": "bad request"}, {}, False
-            if isinstance(body, Stream):
-                await _stream(writer, status, body, headers, head.startswith(b"HEAD "))
-                return
+            gone = req._gone if req is not None else None  # Request.gone, if the handler watched its client
+            try:
+                if isinstance(body, Stream):
+                    await _stream(writer, status, body, headers, head.startswith(b"HEAD "), reader, gone)
+                    return
+                if gone is not None and gone.done():
+                    return  # the client left while its answer was made: nothing to send it
+            finally:
+                if gone is not None:  # still waiting means no byte was read: the next request stays intact
+                    gone.cancel()
+                    await asyncio.gather(gone, return_exceptions=True)
             out = response(status, body, headers, keep)
             if head.startswith(b"HEAD "):
                 out = out[:out.index(b"\r\n\r\n") + 4]  # a HEAD answer has headers only

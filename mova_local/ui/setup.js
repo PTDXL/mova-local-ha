@@ -313,7 +313,9 @@ function renderLicence() {
   const parts = [lic.backup ? `Backup stored (vendor: ${lic.backup_vendor}).` : "No backup yet.",
     lic.generated ? `Generated licence ready (product key ${lic.tx_product_key}).`
       : lic.from_options ? "The add-on options hold a licence." : "No licence generated yet.",
-    lic.active ? `Last push: ${lic.active === "generated" ? "the generated licence" : "the backup"}.` : ""];
+    lic.active ? `Last push: ${lic.active === "generated" ? "the generated licence" : "the backup"}.` : "",
+    lic.robot_vendor ? `The robot reports vendor: ${lic.robot_vendor}.` : "",
+    lic.taken === false ? "The robot did not take the last push and still runs its old licence." : ""];
   say("lic-state", parts.filter(Boolean).join(" "));
   $("btn-backup").disabled = !!lic.backup;
   if (lic.download_pending && !S.token) {
@@ -527,8 +529,12 @@ async function doSwitch() {
   busy("btn-switch", true);
   const res = await post("api/setup/licence/switch", {confirm: typed});
   $("in-switch").value = "";
-  say("switch-msg", res.status === 200 ? "Licence sent. Within about 3 minutes the robot's video service should " +
-    "connect: watch the video check in step 1." : why(res));
+  const d = res.data || {};
+  say("switch-msg", res.status !== 200 ? why(res)
+    : d.taken === false ? `Licence sent, but the robot still reports vendor ${d.robot_vendor}: its firmware did not ` +
+      "take the switch, so real-time video cannot work on this robot. Roll back (step 5e) to keep the page in step."
+    : (d.taken ? "The robot now runs the new licence. " : "Licence sent. ") + "Within about 3 minutes the robot's " +
+      "video service should connect: watch the video check in step 1.");
   await refresh();
 }
 
@@ -614,7 +620,8 @@ async function doRollback() {
   busy("btn-rollback", true);
   const res = await post("api/setup/licence/rollback", {confirm: typed});
   $("in-rollback").value = "";
-  say("rollback-msg", res.status === 200 ? "Original licence sent back to the robot." : why(res));
+  say("rollback-msg", res.status !== 200 ? why(res) : "Original licence sent back to the robot." +
+    ((res.data || {}).taken === false ? " It still reports the other vendor: restart the robot to finish." : ""));
   await refresh();
 }
 

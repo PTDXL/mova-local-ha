@@ -175,7 +175,9 @@ LANGUAGE_NAMES = {**{v: k for k, v in LANGUAGES.items()}, "HE": "hebrew"}
 LANGUAGE_CODE = re.compile(r"[A-Z]{2,3}")  # [inferred] from the live 7.15 "EN,DE,..." form
 AUTO_SELECTS = {"mop_extend_frequency": ("Mop Extend Frequency", "ExtrFreq", {"standard": 7, "intelligent": 1, "high": 2}),
                 # camera.md VideoPromptSettingPage: 0 prompt on enter and exit, 1 every 15 s, 2 lights only
-                "video_prompt_level": ("Video Prompt Level", "MonitorPromptLevel", {"weak": 0, "strong": 1, "quiet": 2})}
+                "video_prompt_level": ("Video Prompt Level", "MonitorPromptLevel", {"weak": 0, "strong": 1, "quiet": 2}),
+                # tables.MoppingType [T select.py:321-329]; not built when 4.50 also lists CleanRoute (exists)
+                "mopping_type": ("Mopping Type", "CleanType", {"daily": 0, "accurate": 1, "deep": 2})}
 BACKWASH = "BackWashType"
 FREQUENCY = {"by_area": 1, "by_time": 2, "by_room": 3, "intelligent": 4}  # tables.SelfCleanFrequency
 SUPER_WASH = "SuperWash"
@@ -349,6 +351,8 @@ def _prop(suffix):
 
 def exists(c, suffix):
     """Existence rule (PHASE2 §A)."""
+    if suffix == "mopping_type" and ent.auto_switch(c, ent.CLEAN_ROUTE) is not None:
+        return False  # the route select covers it, as in the integration [T select.py:325-328]
     if suffix in AUTO_SWITCHES or suffix in AUTO_SELECTS:
         return ent.auto_switch(c, (AUTO_SWITCHES.get(suffix) or AUTO_SELECTS[suffix])[1]) is not None
     if suffix in AI_BITS:
@@ -426,6 +430,8 @@ def available(c, suffix):
         return _ai(c) is not None and bool(_ai(c) & OBSTACLE)
     if suffix == "auto_empty_area":  # live 06/12: the robot answers code 0 but keeps 28.95 unless 15.1 is 4
         return ent.raw(c, AUTO_EMPTY) == HIGH_FREQUENCY
+    if suffix == "mopping_type":  # not while a task runs, as in the integration [T dreame/types.py:2157-2158]
+        return not ent.task_open(c)
     if suffix == "wetness_level":  # same property and rules as the built-in mop_pad_humidity select (ENTITIES §5.4)
         return ent.select_available(c, "mop_pad_humidity")
     if suffix in ("self_clean_area", "self_clean_time"):

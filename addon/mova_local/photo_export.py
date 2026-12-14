@@ -51,14 +51,19 @@ REQUIRED = ((2, 1), (3, 2), (4, 7))  # state, charging status, task status: CORE
 OPTIONAL = ((2, 2), (4, 1), (4, 17), (4, 25))  # error, status, paused, station status
 
 
+def stale(c, since):
+    """The first value finished_on_dock waits for, as "siid.piid", or None when all are fresh."""
+    after = int(since * 1000)  # cache update times are ms (robot.Robot._cache_items)
+    for k in REQUIRED + OPTIONAL:
+        if (k in c or k in REQUIRED) and (k not in c or not isinstance(c[k][1], int) or c[k][1] < after):
+            return f"{k[0]}.{k[1]}"
+    return None
+
+
 def finished_on_dock(c, since):
     """Fail closed: a known docked state (2.1 through ent.state), no open task, no mop washing, and every value read
     here updated at or after `since` (epoch s of the last robot connect; None = unknown, never finished)."""
-    if since is None:
-        return False
-    after = int(since * 1000)  # cache update times are ms (robot.Robot._cache_items)
-    if any(k not in c or not isinstance(c[k][1], int) or c[k][1] < after for k in REQUIRED) \
-            or any(k in c and (not isinstance(c[k][1], int) or c[k][1] < after) for k in OPTIONAL):
+    if since is None or stale(c, since) is not None:
         return False
     return ent.state(c)[0] in DONE and ent.on_dock(c) and not ent.task_open(c) and not ent.washing(c) \
         and not ent.washing_paused(c)
@@ -130,6 +135,7 @@ class PhotoExport:
         self._logged = set()  # paths already logged as skipped
         self._hold_until, self._failed = 0.0, None  # fresh-request backoff and the path that brought nothing
         self._dirty = False  # the state file is behind self.exported
+        self.waiting_for = None  # diagnostic: the value not updated since the robot connected, as "siid.piid" (#21)
         self.error = None  # diagnostic: why the last pass could not write
         self.last_upload_failed = None  # {"at", "path"} of the last fresh request that brought no JPEG
         self.last = None  # (jpeg bytes, sidecar) of the newest export: the image entity
@@ -140,12 +146,19 @@ class PhotoExport:
         self._done = set(self.exported)
 
     def status(self):
-        return {"exported": len(self.exported), "error": self.error, "last_upload_failed": self.last_upload_failed,
+        return {"exported": len(self.exported), "error": self.error, "waiting_for": self.waiting_for, "last_upload_failed": self.last_upload_failed,
                 "requests_held_until": datetime.fromtimestamp(self._hold_until).astimezone().isoformat(
                     timespec="seconds") if self._hold_until > self._clock() else None}
 
     def _ready(self, ctx):
-        return self.online() and finished_on_dock(ctx.cache, self.connected_at())
+        if not self.online():
+            return False
+        since = self.connected_at()
+        waiting = stale(ctx.cache, since) if since is not None else None
+        if waiting != self.waiting_for and waiting is not None:
+            log.info("photo export: waiting for property %s, not updated since the robot connected", waiting)
+        self.waiting_for = waiting
+        return finished_on_dock(ctx.cache, since)
 
     def due(self, ctx, now):
         """True when a pass should run now. Any state but finished on the dock arms the next pass."""

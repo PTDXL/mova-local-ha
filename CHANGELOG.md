@@ -2,9 +2,47 @@
 
 Earlier versions, from 0.1.6 (public on 5 December 2026), are in the git history.
 
-## 0.3.16-lv1 (experimental fork, not released upstream)
+## 0.3.20-lv1 (experimental fork, not released upstream)
+
+Upstream 0.3.20 merged; the LinkVisual start keeps its own token fields ahead of the Tencent `tx` start.
+
+## 0.3.16-lv1 (experimental fork)
 
 New option `camera_linkvisual` (default off): three `ha`-class routes that start, end and read a LinkVisual (Alibaba) monitor for an outside client such as a fork of [dreame-live-camera](https://github.com/felixsteghofer/dreame-live-camera). `POST /api/linkvisual/start` with `{"channelId": "<iotId>"}` verifies the PIN, starts the monitor with `token "alify"`, `area "4"` and that channelId, and keeps it alive; `POST /api/linkvisual/stop` ends it; `GET /api/linkvisual/state` reads 10001.1. The add-on itself sends nothing to any cloud; the client does the Alibaba signaling and receives the video over LAN UDP, and the robot must reach the Alibaba IoT MQTT for it. The guard is unchanged (no 10001/7, no 4/1100). See docs/VIDEO.md §8.
+
+## 0.3.20
+
+After a licence switch or rollback, the setup page now reads back the licence the robot runs and says when the robot kept its old one. Some models accept the switch without an error and stay on `ali`, so their real-time video cannot start: the P10 Pro Ultra ([#23](https://github.com/JustAnotherPU/mova-local-ha/issues/23)) and the US X50 ([#2](https://github.com/JustAnotherPU/mova-local-ha/issues/2)). The page used to show the new licence as active anyway.
+
+## 0.3.19
+
+All viewers of the real-time video now share one connection to the robot. Home Assistant often opens the stream twice, and each request used to start its own. A viewer who arrives late usually gets a picture within a second, and a slow viewer is dropped without holding up the others. On a MOVA V50, 5 of 5 pairs of viewers and a group of three shared one stream. Thanks to @TheEvilCoder42, with the fan-out by @dominikprucha ([PR #27](https://github.com/JustAnotherPU/mova-local-ha/pull/27)).
+
+## 0.3.18
+
+In the first minutes after an add-on restart, live video now says why it does not start: the robot's video service has not registered with the add-on yet. 0.3.17 already named the case where the robot's video service drops while the add-on runs.
+
+`dns_check_resolver` refuses loopback, broadcast, multicast and link-local addresses, which the robot cannot ask.
+
+## 0.3.17
+
+Real-time video now works on Dreame robots that never report a video address, such as the X50 Ultra: the add-on takes the address from the robot's own STUN traffic. Thanks to @AlgMi ([PR #13](https://github.com/JustAnotherPU/mova-local-ha/pull/13)). The setup check uses the same address, so its video step no longer fails on these robots ([#20](https://github.com/JustAnotherPU/mova-local-ha/issues/20)).
+
+Live video starts as soon as the robot answers. The robot never answers a request sent before its video service is up, so about 3 starts in 10 used to show no picture on a MOVA V50. The add-on now asks again until the robot streams, and frees the robot's video connection when the viewer leaves. On the V50, 30 of 30 starts streamed once its video service was up, the first frame after 1.3 to 6.6 s. Thanks to @singed421 ([PR #19](https://github.com/JustAnotherPU/mova-local-ha/pull/19)). Two follow-ups from its review: a robot that answers in time but sends its first frame up to 3 s later is no longer cut off, and a start never runs past Home Assistant's 30 s.
+
+After an add-on restart the robot reconnects its Wi-Fi, and its video service answers nowhere until it reports a new address, a minute or two later. Live video started in that window used to fail as if Do Not Disturb were on. The add-on now says the video service is reconnecting, retries within the start time, and logs when the robot's video service leaves and comes back. VIDEO.md and the README explain the delay.
+
+The hub can run behind a port forward: STUN and the gateway bind `bind_host`, and the new option `hub_gateway_port` sets where the gateway listens. Thanks to @TheEvilCoder42 ([PR #18](https://github.com/JustAnotherPU/mova-local-ha/pull/18)).
+
+Robots without a cleaning route get a Mopping Type select ([PR #25](https://github.com/JustAnotherPU/mova-local-ha/pull/25)), and `vacuum.clean_area` now lists the saved map's rooms ([PR #26](https://github.com/JustAnotherPU/mova-local-ha/pull/26)). Thanks to @michalg- for both.
+
+On the V50 Ultra the Route select offers `intensive` and `deep` as well as `quick` and `standard`, in every cleaning mode, as the vendor app does. Other models keep the two routes until someone confirms the same there ([#29](https://github.com/JustAnotherPU/mova-local-ha/issues/29)).
+
+New option `dns_check_resolver`: the DNS server the setup check asks. Set it when AdGuard Home or Pi-hole runs on another host than the router. Empty keeps the default gateway ([#17](https://github.com/JustAnotherPU/mova-local-ha/issues/17)).
+
+With `hub_gateway: on`, the log now says whether the hub sent the robot its gateway setting and, if not, why. At `log_level: debug` it also lists the topics the robot's video SDK subscribes and publishes to, with the robot's ids masked ([#30](https://github.com/JustAnotherPU/mova-local-ha/issues/30)).
+
+The photo export says which robot value it is waiting for, in `/api/state` (`photo_export.waiting_for`) and once in the log ([#21](https://github.com/JustAnotherPU/mova-local-ha/issues/21)).
 
 ## 0.3.16
 

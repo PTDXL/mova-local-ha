@@ -94,7 +94,9 @@ class Config:
     hub: bool = _opt("bool", False)  # PHASE2 §C: the built-in hub
     hub_passthrough: str = _opt("str?", "")  # PHASE2 C4: host:port for non-robot peers on 8883
     hub_gateway: str = _opt(("off", "on", "reset"), "off")  # VIDEO §5.8: the local Tencent gateway
+    hub_gateway_port: int = _opt("port", 80)  # where the gateway listens; the robot always calls port 80
     dns: str = _opt(("off", "on"), "off")  # PHASE2 D3: built-in DNS
+    dns_check_resolver: str = _opt("str?", "")  # #17: the DNS server the pre-flight check asks; "" = default gateway
     # other
     log_level: str = _opt(("debug", "info", "warning", "error"), "info")
 
@@ -218,6 +220,12 @@ def _ipv4(value, unspecified):
     return unspecified or not ip.is_unspecified
 
 
+def _unicast(value):
+    """Not loopback, broadcast, multicast or link-local: the robot could not ask such a server."""
+    ip = ipaddress.IPv4Address(value)
+    return not (ip.is_loopback or ip.is_multicast or ip.is_link_local or ip == ipaddress.IPv4Address("255.255.255.255"))
+
+
 def load(path="/data/options.json") -> Config:
     with open(path) as f:
         raw = json.load(f)
@@ -243,9 +251,11 @@ def load(path="/data/options.json") -> Config:
     for name in ("device_uid", "device_model", "region"):
         if name in values and _TOPIC_UNSAFE.search(values[name]):
             errors.append(f"{name}: must not contain / + # or NUL (used in MQTT topics)")
-    for name in ("bind_host", "integration_host"):  # both reach a bind or bindDomain as they are
+    for name in ("bind_host", "integration_host", "dns_check_resolver"):  # bind, bindDomain, a DNS server address
         if values.get(name) and not _ipv4(values[name], unspecified=name == "bind_host"):
             errors.append(f"{name}: must be empty or an IPv4 address")
+        elif name == "dns_check_resolver" and values.get(name) and not _unicast(values[name]):
+            errors.append(f"{name}: must be the address of a DNS server on the LAN")  # the robot asks it
     passthrough = values.get("hub_passthrough")
     if passthrough and not ((m := _HOST_PORT.fullmatch(passthrough)) and 1 <= int(m.group(1)) <= 65535):
         errors.append("hub_passthrough: must be empty or host:port")

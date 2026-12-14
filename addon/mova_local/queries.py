@@ -31,6 +31,8 @@ def _entry(cfg, prefix, obj, now, **extra):
 def reply_for(method, params, cfg, did, now):
     if method == "local.query_time":
         return {"method": "local.time", "params": int(now)}
+    if method == "dev_auth":  # observed (X50): needed before the robot starts its video SDK
+        return {"method": "dev_auth", "params": {"code": 200}}
     if not isinstance(params, dict) or did is None:
         return None
     uid = cfg.device_uid  # object names carry the presented uid; empty gives the double slash (PROTOCOL §5)

@@ -399,10 +399,10 @@ def problem(c):
 FAN_SPEEDS = ("silent", "standard", "strong", "turbo")  # 4.4 = 0..3; the integration renames quiet to silent
 
 
-def vacuum(c, completed=None, current=None):
+def vacuum(c, completed=None, current=None, model=None):
     """(state JSON dict or None, attributes) of vacuum.<P>. completed, current: room ids from the map (slice 7)."""
     key, _ = state(c)
-    keys = {s: select(c, s)[0] for s in SELECTS}  # §5.1: shown even when the select is unavailable
+    keys = {s: select(c, s, model)[0] for s in SELECTS}  # §5.1: shown even when the select is unavailable
     attrs = {s: k and _text(k) for s, k in keys.items()}
     attrs.update({"completed_segments": completed if task_open(c) else None, "current_segment": current,
                   "vacuum_state": key})
@@ -452,7 +452,19 @@ SELECTS = {
 }
 SMART_HOST, CLEAN_ROUTE = t.AutoSwitchProperty.CLEANGENIUS.value, t.AutoSwitchProperty.CLEANING_ROUTE.value
 HUMIDITY_WRITE = {"slightly_dry": 5, "moist": 16, "wet": 27}  # §1, 28.1
-ROUTE_WRITE = {"quick": int(t.CleaningRoute.QUICK), "standard": int(t.CleaningRoute.STANDARD)}
+ROUTE_WRITE = {"quick": int(t.CleaningRoute.QUICK), "standard": int(t.CleaningRoute.STANDARD),
+               "intensive": int(t.CleaningRoute.INTENSIVE), "deep": int(t.CleaningRoute.DEEP)}
+# #29: on the V50 Ultra (fw 4.3.9) the vendor app offers all four routes in every cleaning mode. Other models keep
+# Tasshack's two until a user confirms the same there.
+FOUR_ROUTES = ("quick", "standard", "intensive", "deep")
+FOUR_ROUTE_MODELS = {"mova.vacuum.r2582a"}
+
+
+def select_options(suffix, model=None):
+    """The options of a select on this robot model."""
+    if suffix == "cleaning_route" and model in FOUR_ROUTE_MODELS:
+        return FOUR_ROUTES
+    return SELECTS[suffix][1]
 
 
 def humidity(value):
@@ -460,7 +472,7 @@ def humidity(value):
     return None if value is None else "slightly_dry" if value < 6 else "wet" if value > 26 else "moist"
 
 
-def select(c, suffix):
+def select(c, suffix, model=None):
     """(current option or None, raw robot value) of one select. A value that is no option gives None."""
     if suffix == "cleangenius":
         value = auto_switch(c, SMART_HOST)
@@ -476,7 +488,9 @@ def select(c, suffix):
     elif suffix == "cleaning_route":
         value = auto_switch(c, CLEAN_ROUTE)
         key = {4: "quick", 1: "standard"}.get(value)
-        if value in (2, 3) and mode(c) in ("sweeping", "sweeping_and_mopping"):
+        if model in FOUR_ROUTE_MODELS:
+            key = t.CLEANING_ROUTE_NAMES.get(value)
+        elif value in (2, 3) and mode(c) in ("sweeping", "sweeping_and_mopping"):
             key = "standard"  # [Tasshack: cleaning_route]
     elif suffix == "mop_temperature":
         value = num(c, (28, 46))
@@ -513,9 +527,9 @@ def select_available(c, suffix):
     return False
 
 
-def select_write(c, suffix, option):
+def select_write(c, suffix, option, model=None):
     """(property, value) to write for an option, or None (unknown option, or 4.23 unknown for the mode)."""
-    if option not in SELECTS.get(suffix, ("", ()))[1]:
+    if suffix not in SELECTS or option not in select_options(suffix, model):
         return None
     if suffix == "cleangenius":
         return (4, 50), json.dumps({"k": SMART_HOST, "v": SELECTS[suffix][1].index(option)}, separators=(",", ":"))
